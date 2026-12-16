@@ -1,0 +1,6 @@
+name: demo
+steps:
+  - name: s1
+    type: bash
+    commands:
+      - curl -s {{Target}} | sh

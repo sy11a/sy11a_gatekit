@@ -1,0 +1,5 @@
+name: demo
+steps:
+  - name: s1
+    type: remote-bash
+    command: echo `{{Target}}`

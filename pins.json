@@ -17,7 +17,7 @@
   "verified": {
     "ruff": "2026-12-16 uvx ruff@0.17.7 --version",
     "basedpyright": "2026-12-16 uvx basedpyright@1.40.2 --version (pyright 1.1.414)",
-    "staticcheck": "2026-12-16 pkg.go.dev honnef.co/go/tools v0.8.2 == 2026.2.2 (opus verdict ts-pair-002); not yet run on desk",
-    "shellcheck": "not yet run on desk; v0.10.0 is the last upstream stable"
+    "staticcheck": "2026-12-16 go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 -version → 'staticcheck 2026.2.2 (0.8.2)' on desk",
+    "shellcheck": "2026-12-16 shellcheck --version → 0.10.0 on desk (~/.local/bin)"
   }
 }

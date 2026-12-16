@@ -21,50 +21,111 @@ error), one finding per line on stdout.
 
 - `gofmt -l <paths>` — listed file = finding (exit 1 if any).
 - `go vet ./...` and `go build ./...` run only when a go.mod exists in the consumer
-  repo; gatekit invokes them in the consumer root (not path-scoped).
-- staticcheck (`go run honnef.co/go/tools/cmd/staticcheck@<pin>`, config
-  `configs/staticcheck.conf`: all checks minus ST*/QF*) is OUR-DIRS-ONLY — the
-  consumer passes its own dirs via `--paths`; never on upstream code.
+  repo; gatekit invokes them in the consumer root (not path-scoped). **Pass/fail is
+  decided by the tool's return code** (gofmt/vet/build): exit≠0 = findings=1 line
+  naming the gate + the tool's stderr forwarded to stderr. Never count stderr lines
+  as findings (`go: downloading …` on a cold cache must not flip the gate).
+- staticcheck (`go run honnef.co/go/tools/cmd/staticcheck@<pin>`, checks from
+  `configs/staticcheck.conf` passed via `-checks`, all minus ST*/QF*) runs ONLY on
+  explicit `--paths` given by the consumer (its own dirs), never on default paths
+  and never on upstream files; file arguments are converted to package patterns
+  with an explicit `./` prefix (`./ourdir/...`) so they match as filesystem paths,
+  not import paths. Pin is verified (see pins.json).
 
 ## Seam (`gatekit seam --pin <ref> [--ledger <upstream-patches.md>] [--ours-dirs d1,d2]`)
 
 Fork discipline made deterministic (target-scout D7):
-1. `git diff --name-only <pin>..HEAD` (or --diff <range>) → every changed path that
-   predates the pin (upstream file) must appear in the ledger's patch table, and the
-   diff's line count for that file must be within the ledger's budget column.
-2. Every ADDED `.go` file must live under an `--ours-dirs` prefix.
-3. Ledger missing / unparseable = exit 2 (fail closed).
-Ledger format: the existing `docs/upstream-patches.md` table — columns:
-`# | File | Change | Reason | Upstream PR?` plus a `Budget` column (max changed
-lines; `|`-escaped). Budget absent = 0 (any change fails).
+1. `git diff --name-only --no-renames -z <pin>..HEAD` (or --diff <range>) run from
+   the repo top level → every changed path that predates the pin (upstream file)
+   must appear in the ledger's patch table, and the diff's line count for that file
+   (from `--numstat -z` with `core.quotePath=false`, binary = 1 line) must be
+   within the ledger's Budget column. Any git failure = exit 2 (fail closed).
+   `--no-renames` so an upstream file cannot be smuggled into ours-dirs by
+   renaming; quoted/`-z` output so non-ASCII paths survive end to end.
+2. Every ADDED `.go` file must live under an `--ours-dirs` prefix (component-wise:
+   `ours/` does not match `ours-x/`; entries normalized — stripped of `./` and
+   whitespace). "Added" = path absent from the pin, decided by
+   `git ls-tree <pin> -- <path>` being empty (locale-independent; never by
+   parsing git stderr; the pin tree is listed once per run, not per file).
+3. Ledger missing / unparseable = exit 2 (fail closed); non-integer budget = exit 2.
+Ledger format: the existing `docs/upstream-patches.md` table — columns mapped BY
+HEADER NAME (`File`, `Budget`; `# | File | Change | Reason | Upstream PR? | Budget`),
+rows split on unescaped `|`, table ends at the first non-table line.
 
 ## YAML (`gatekit yaml [--paths ...]`)
 
-Narrow template-injection check for osmedeus workflow YAML (pure Python, no deps):
-- Flag `bash`/`remote-bash` step `command` values containing `$(`, backtick,
-  `| sh`, `| bash`, `eval ` or `{{` interpolation directly adjacent to shell
-  metacharacters (`{{var}}$( `, `` `{{var}}` ``).
-- Flag `condition:`/JS fields containing `eval(` or `Function(`.
+Narrow template-injection check for osmedeus workflow YAML (pure Python, no deps).
+Real osmedeus schema (verified against upstream `platform/osmedeus-dashboard/
+mock-workflows/`): steps carry `type:` (`bash`, `remote-bash`, ...) and shell
+fields `command:` (string), `commands:` / `parallel_commands:` (lists).
+- For every STEP — including steps nested under `parallel_steps:` lists and a
+  `foreach` step's `step:` key — buffer the whole step block and decide its
+  `type:` when the step ends (`command:` may legitimately appear BEFORE
+  `type: bash`); a nested step carries its own type/values and NEVER mutates the
+  enclosing step's state. Scan `command`/`commands`/`parallel_commands`
+  (inline scalars, `- ` list items INCLUDING indentless sequences, and `|`/`>`
+  block-scalar multi-line values; a block-scalar header may carry a trailing
+  comment, `command: | # note`) for `type:` in {`bash`, `remote-bash`} (quoted
+  or not). Lines INSIDE a collected block-scalar body are data — never parsed as
+  step keys. Flow-style steps (`- {type: bash, command: …}`) are OUT OF SCOPE for
+  this gate (upstream `workflow validate` owns structure; the gate targets the
+  block-style YAML the osmedeus docs use) and are not mentioned in findings.
+  Per scan, every LINE of every collected value is checked for:
+  - command substitution with template interpolation: `{{` appearing INSIDE a
+    `$( … )` or `` ` … ` `` span — the span scan counts BOTH `$(…)` openings and
+    bare `(` while inside a span, so `n=$(grep -E '(a|b)' {{T}})` is caught;
+  - `| sh` / `| bash` / `|sh` / `|bash` at a word boundary;
+  - `eval ` as a command prefix (any line, so `^\s*eval\s` semantics).
+- Flag `pre_condition:`/`condition:` JS fields containing `eval(` or `Function(` —
+  including multi-line `condition: |` bodies; a `|`/`>` block scalar under ANY key
+  is body data (never step keys), and JS-field bodies still get the JS regex.
+- A key whose value is only a comment (`commands: # setup`) counts as EMPTY — the
+  key opens its list/child scope and is never a scanned value.
+- Out of scope, post-v0 (do not report): multi-line plain scalars (a value
+  continued on following lines), multi-line flow lists (`[ … ]` across lines),
+  bare `-` bullets with keys on the following lines, quoted keys (`"command":`),
+  and `$(` spans crossing a block-scalar line break.
+- Do NOT flag: `$(` without template interpolation inside (`echo $(date) > {{O}}/b`
+  is legitimate), plain redirects/composition (`>`, `<`, `;`, single `|`, `&&`),
+  `{{…}}` outside substitution spans. A `type:` on a list-item line applies to that
+  step only, never to the next.
 - Unknown top-level keys are NOT checked here (upstream `workflow validate` owns
   that; contribute the injection rule upstream as a LinterRule — backlog).
+- Unreadable explicit path = exit 2 (usage error), not a finding.
 
 ## Shell (`gatekit shell [--paths ...]`)
 
 `shellcheck --severity=warning <paths>`; binary resolved from PATH or
 `$GATEKIT_SHELLCHECK` (bootstrap `tools/install-shellcheck.sh` downloads the pinned
-release into `~/.local/share/gatekit/bin`).
+release into `~/.local/share/gatekit/bin`). Info-level findings (e.g. SC2086) pass
+by design — the gate sits at warning severity to stay fast and low-noise. If the
+resolved shellcheck's `--version` differs from the pin, print a warning line but do
+not fail (version drift is a pins-discipline matter, tracked in the kit).
 
 ## .NET (`gatekit dotnet [--project <sln>]`)
 
 Thin delegate: `dotnet tool run sy11a-lint -- check` / `sy11a-arch check` when the
-consumer has them; skip (exit 0, one "skipped" line) when no .NET project exists.
+consumer has them. Skip is decided ONLY by the absence of the dotnet binary or a
+local-tools manifest — NEVER by parsing tool output ("not found" in a finding line
+is a finding, not a skip). A dotnet run that exits 1 with zero counted findings
+falls under the all-gates zero-findings rule (FAIL). Skip (exit 0, one "skipped"
+line) when no .NET project exists.
 
 ## All (`gatekit all [--base <ref>] [--paths ...]`)
 
-Union of changed files vs `--base` (default: repo HEAD if not a git repo? no —
-`--base` required outside a git repo) intersected with each gate's file mask, plus
-repo-level gates (go build/vet) when applicable. Missing stack = one `skip` line,
-exit 0. This is the lean-worker/CI entrypoint: one command, stable summary,
+Union of changed files vs `--base` (required outside a git repo) intersected with
+each gate's file mask, plus repo-level gates (go build/vet) when applicable.
+Changed files = `git diff --name-only --diff-filter=ACMR --no-renames <base>...HEAD`
+(deleted files excluded). Explicit `--paths` entries that are directories are
+expanded to their matching files; absolute `--paths` pass through unchanged
+(relative paths are repo-top-relative). All gates run against repo-top-relative
+paths (resolved against the repo root), never the caller's cwd — a run from a
+subdirectory behaves identically. Missing stack = one `skip` line, exit 0.
+**A gate that exits 1 with zero counted findings = FAIL** (emit one finding line
+carrying the tool's stderr) — this rule covers EVERY stack gate including dotnet.
+Finding counting counts real per-line findings only (`ruff check --quiet` for
+clean per-line output; format check contributes exactly 1 finding when it fails).
+This is the lean-worker/CI entrypoint: one command, stable summary,
 last line = `gatekit: PASS` or `gatekit: FAIL n findings`.
 
 ## Consumer wiring

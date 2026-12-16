@@ -1,0 +1,1050 @@
+#!/usr/bin/env python3
+"""gatekit — deterministic multi-stack code gates.
+
+Fast linters, pinned tools (versions live ONLY in pins.json), diff-scoped,
+stable exit codes: 0 = pass, 1 = findings, 2 = usage/config error.
+Contract: docs/specs/gates.md. Python 3.12+, stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+KIT_ROOT = Path(__file__).resolve().parent.parent
+EXIT_OK, EXIT_FINDINGS, EXIT_USAGE = 0, 1, 2
+
+PYTHON_EXTS = {".py"}
+GO_EXTS = {".go"}
+YAML_EXTS = {".yaml", ".yml"}
+SHELL_EXTS = {".sh", ".bash"}
+DOTNET_EXTS = {".cs", ".csproj", ".sln"}
+
+# ----------------------------------------------------------------------
+# plumbing
+
+
+def die(msg: str, code: int = EXIT_USAGE) -> int:
+    print(f"gatekit: {msg}", file=sys.stderr)
+    return code
+
+
+def forward_stderr(proc: subprocess.CompletedProcess, tool: str) -> None:
+    """Forward a tool's stderr to our stderr (never counted as findings)."""
+    if proc.stderr:
+        err = proc.stderr if proc.stderr.endswith("\n") else proc.stderr + "\n"
+        for ln in err.splitlines():
+            print(f"{tool}: {ln}", file=sys.stderr)
+
+
+def run_cmd(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess | None:
+    """Run a pinned tool; None means the binary could not be executed.
+
+    # noqa is required here: gatekit itself is the one subprocess gateway
+    (spec: S603/S607 are allowed only in the subprocess wrapper context).
+    """
+    try:
+        return subprocess.run(  # noqa: S603 - constant argv built from pins.json only
+            argv,
+            cwd=None if cwd is None else str(cwd),
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        return None
+
+
+def load_pins() -> dict:
+    pins_file = KIT_ROOT / "pins.json"
+    try:
+        return json.loads(pins_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot read pins.json: {exc}") from exc
+
+
+def pinned_argv(pins: dict, tool: str) -> list[str]:
+    """Build argv from pins.json invocations template, e.g. 'uvx ruff@{pin}'."""
+    version = pins.get("pins", {}).get(tool)
+    template = pins.get("invocations", {}).get(tool)
+    if not isinstance(version, str) or not version or not isinstance(template, str):
+        raise ConfigError(f"pins.json has no usable pin/invocation for {tool!r}")
+    return shlex.split(template.replace("{pin}", version))
+
+
+class ConfigError(Exception):
+    """Raised for config problems -> exit 2 (fail closed)."""
+
+
+def expand_paths(paths: list[str], exts: set[str]) -> list[str]:
+    """Expand directories into matching files; keep explicit files as-is."""
+    out: list[str] = []
+    for p in paths:
+        if Path(p).is_dir():
+            for dirpath, dirnames, filenames in os.walk(p):
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in {".git", "node_modules", ".venv"}
+                )
+                for name in sorted(filenames):
+                    if Path(name).suffix in exts:
+                        out.append(str(Path(dirpath) / name))
+        else:
+            out.append(p)
+    return out
+
+
+def emit(proc: subprocess.CompletedProcess | None, tool: str) -> tuple[int, int]:
+    """Print a tool's stdout (one finding per line); return (mapped_exit, n_lines).
+
+    Tool stderr is forwarded to stderr and NEVER counted as a finding.
+    """
+    if proc is None:
+        print(f"gatekit: tool {tool!r} not found on PATH", file=sys.stderr)
+        return EXIT_USAGE, 0
+    forward_stderr(proc, tool)
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    for ln in lines:
+        print(ln)
+    exit_code = (
+        EXIT_OK if proc.returncode == 0 else (EXIT_FINDINGS if proc.returncode == 1 else EXIT_USAGE)
+    )
+    return exit_code, len(lines)
+
+
+# ----------------------------------------------------------------------
+# gate: python
+
+
+def resolve_ruff_config() -> str | None:
+    """Nearest ruff.toml wins; otherwise the kit default configs/ruff.toml."""
+    for name in ("ruff.toml", ".ruff.toml"):
+        if Path.cwd().joinpath(name).is_file():
+            return None  # ruff discovers the nearest config itself
+    kit_default = KIT_ROOT / "configs" / "ruff.toml"
+    if kit_default.is_file():
+        return str(kit_default)
+    raise ConfigError("no ruff.toml in cwd and kit configs/ruff.toml is missing")
+
+
+def gate_python(paths: list[str] | None, pins: dict) -> tuple[int, int]:
+    targets = expand_paths(paths or ["."], PYTHON_EXTS) or list(paths or ["."])
+    config = resolve_ruff_config()
+    base = pinned_argv(pins, "ruff")
+    total = 0
+
+    # format --check: exactly ONE finding when it fails (spec: All).
+    fmt_argv = [*base, "format", "--check"]
+    if config:
+        fmt_argv += ["--config", config]
+    fmt_argv += targets
+    fmt = run_cmd(fmt_argv)
+    if fmt is None:
+        return die("ruff (uvx) not found on PATH", EXIT_USAGE), 0
+    forward_stderr(fmt, "ruff format")
+    if fmt.returncode not in (0, 1):
+        return die(f"ruff format failed (exit {fmt.returncode})", EXIT_USAGE), 0
+    if fmt.returncode == 1:
+        # ruff >=0.17 prints a diagnostic block: `unformatted: ...` + `--> p:1:1`.
+        # Exactly ONE finding line, naming the files (spec: All).
+        files: list[str] = []
+        for ln in fmt.stdout.splitlines():
+            if "-->" not in ln:
+                continue
+            loc = ln.split("-->", 1)[1].strip()
+            m = re.match(r"^(.*?):\d+:\d+$", loc)
+            p = m.group(1) if m else loc
+            if p and p not in files:
+                files.append(p)
+        listing = " ".join(files) if files else "(run ruff format to fix)"
+        print(f"ruff format: would reformat: {listing}")
+        total += 1
+
+    # check --quiet --output-format concise: one finding per line, no summary.
+    check_argv = [*base, "check", "--quiet", "--output-format", "concise"]
+    if config:
+        check_argv += ["--config", config]
+    code, n = emit(run_cmd([*check_argv, *targets]), "ruff check")
+    if code == EXIT_USAGE:
+        return EXIT_USAGE, total + n
+    n_total = total + n
+    exit_code = EXIT_FINDINGS if (code == EXIT_FINDINGS or n_total) else EXIT_OK
+    return exit_code, n_total
+
+
+# ----------------------------------------------------------------------
+# gate: go
+
+
+def load_staticcheck_checks() -> list[str]:
+    """Parse the checks list out of configs/staticcheck.conf (passed via -checks)."""
+    conf = KIT_ROOT / "configs" / "staticcheck.conf"
+    try:
+        text = conf.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read configs/staticcheck.conf: {exc}") from exc
+    m = re.search(r"checks\s*=\s*\[(.*?)\]", text, re.S)
+    if not m:
+        raise ConfigError("configs/staticcheck.conf: no checks = [...] list")
+    items = [c.strip().strip("\"'") for c in m.group(1).split(",")]
+    items = [c for c in items if c]
+    if not items:
+        raise ConfigError("configs/staticcheck.conf: empty checks list")
+    return items
+
+
+def staticcheck_patterns(paths: list[str]) -> list[str]:
+    """Explicit --paths -> package/dir patterns staticcheck expects (never bare).
+
+    Spec: Go — an explicit `./` prefix (`./ourdir/...`) so the patterns match
+    as filesystem paths, not import paths (a bare `ourdir/...` is read as an
+    import path, matches no packages, and the gate silently passes).  Absolute
+    --paths pass through unchanged — no `./` prefix is prepended to them
+    (spec: All), so `/abs/dir` never becomes `.//abs/dir`.
+    """
+    pats: set[str] = set()
+    for p in paths:
+        pp = Path(p)
+        if pp.is_absolute():
+            if pp.is_dir():
+                pats.add(str(pp) + "/...")
+            elif pp.is_file():
+                pats.add(str(pp.parent) + "/...")
+            continue
+        if pp.is_dir():
+            pats.add("./" + str(pp) + "/...")
+        elif pp.is_file():
+            parent = pp.parent
+            pats.add("./..." if str(parent) == "." else "./" + str(parent) + "/...")
+    return sorted(pats)
+
+
+def gate_go(paths: list[str] | None, pins: dict, run_staticcheck: bool = True) -> tuple[int, int]:
+    targets = expand_paths(paths or ["."], GO_EXTS) or list(paths or ["."])
+    total = 0
+
+    # 1. gofmt -l: pass/fail by return code; listed file = finding.
+    fmt = run_cmd(["gofmt", "-l", *targets])
+    if fmt is None:
+        return die("gofmt not found on PATH; Go toolchain required", EXIT_USAGE), 0
+    forward_stderr(fmt, "gofmt")
+    if fmt.returncode != 0:
+        # e.g. a syntax error: never a silent pass.
+        print(f"go: gofmt failed (exit {fmt.returncode}); stderr above")
+        total += 1
+    else:
+        for line in fmt.stdout.splitlines():
+            if line.strip():
+                print(f"go: not gofmt-formatted: {line}")
+                total += 1
+
+    # 2. repo-level build + vet, only when the consumer has a go.mod.
+    #    Return code decides; stderr lines (e.g. `go: downloading`) never count.
+    if Path("go.mod").is_file():
+        for name, argv in (
+            ("go vet", ["go", "vet", "./..."]),
+            ("go build", ["go", "build", "./..."]),
+        ):
+            proc = run_cmd(argv)
+            if proc is None:
+                return die("go not found on PATH; Go toolchain required", EXIT_USAGE), 0
+            forward_stderr(proc, name)
+            if proc.returncode != 0:
+                print(f"go: {name} failed (exit {proc.returncode}); stderr above")
+                total += 1
+
+    # 3. staticcheck: ONLY on explicit consumer --paths (its own dirs),
+    #    checks from configs/staticcheck.conf via -checks (spec: Go).
+    if run_staticcheck and paths:
+        patterns = staticcheck_patterns(paths)
+        if patterns:
+            sc_argv = [
+                *pinned_argv(pins, "staticcheck"),
+                "-checks",
+                ",".join(load_staticcheck_checks()),
+                *patterns,
+            ]
+            proc = run_cmd(sc_argv)
+            if proc is None:
+                return die("staticcheck invocation failed (go missing?)", EXIT_USAGE), 0
+            forward_stderr(proc, "staticcheck")
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            for ln in lines:
+                print(ln)
+            total += len(lines)
+            if proc.returncode != 0 and not lines:
+                print(f"go: staticcheck failed (exit {proc.returncode}); stderr above")
+                total += 1
+
+    return (EXIT_FINDINGS if total else EXIT_OK), total
+
+
+# ----------------------------------------------------------------------
+# gate: seam (fork discipline)
+
+
+LEDGER_ROW_RE = re.compile(r"^\s*\|(.*)\|\s*$")
+SEP_CELL_RE = re.compile(r"^:?-+:?$")
+UNESCAPED_PIPE_SPLIT = re.compile(r"(?<!\\)\|")
+
+
+def ledger_cells(inner: str) -> list[str]:
+    """Split on UNescaped pipes only; unescape \\| back to a literal pipe."""
+    return [c.replace("\\|", "|").strip() for c in UNESCAPED_PIPE_SPLIT.split(inner)]
+
+
+def parse_ledger(text: str, ledger_path: str) -> dict[str, int]:
+    """Parse the patch table; ConfigError = unparseable (fail closed, exit 2).
+
+    Columns mapped BY HEADER NAME (File, Budget) from
+    `# | File | Change | Reason | Upstream PR? | Budget`; rows split on
+    unescaped pipes; the table ends at the first non-table line.
+    Non-integer / missing Budget = exit 2.
+    """
+    header: dict[str, int] | None = None
+    in_table = False
+    rows: dict[str, int] = {}
+    for line in text.splitlines():
+        m = LEDGER_ROW_RE.match(line)
+        if not m:
+            if in_table:
+                break  # table ends at the first non-table line
+            continue
+        cells = ledger_cells(m.group(1))
+        if cells and all(SEP_CELL_RE.match(c) for c in cells if c):
+            continue  # |---|---| separator row
+        if header is None:
+            if "File" in cells and "Budget" in cells:
+                header = {name: i for i, name in enumerate(cells)}
+                in_table = True
+            continue
+        in_table = True
+        fi = header["File"]
+        if fi >= len(cells) or not cells[fi]:
+            continue
+        bi = header.get("Budget")
+        raw_budget = cells[bi] if bi is not None and bi < len(cells) else ""
+        try:
+            budget = int(raw_budget)
+        except ValueError:
+            raise ConfigError(
+                f"fail-closed: non-integer Budget {raw_budget!r} for {cells[fi]!r} in {ledger_path}"
+            ) from None
+        rows[cells[fi]] = budget
+    if header is None:
+        raise ConfigError(f"fail-closed: unparseable ledger table in {ledger_path}")
+    return rows
+
+
+def git_toplevel() -> str | None:
+    proc = run_cmd(["git", "rev-parse", "--show-toplevel"])
+    if proc is None or proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def git_changed_files(pin_range: str, diff_filter: str | None = None) -> list[str] | None:
+    """Repo-root-relative changed paths, or None if not a repo / git failed.
+
+    `--no-renames` so an upstream file cannot be smuggled into ours-dirs by
+    renaming; `-z` so non-ASCII paths survive.  Paths are relative to the
+    repo top level (spec: Seam — run from the top, fail closed on git errors).
+    """
+    top = git_toplevel()
+    if top is None:
+        return None
+    argv = ["git", "-C", top, "diff", "--name-only", "--no-renames", "-z"]
+    if diff_filter:
+        argv.append(f"--diff-filter={diff_filter}")
+    argv.append(pin_range)
+    diff = run_cmd(argv)
+    if diff is None or diff.returncode != 0:
+        return None
+    return [p for p in diff.stdout.split("\0") if p]
+
+
+def pin_file_set(pin: str, top: str) -> set[str] | None:
+    """Paths present at the pin; None = git failed (fail closed).
+
+    Spec: Seam — "added" is decided by `git ls-tree <pin> -- <path>` being
+    empty, i.e. membership in the pin tree, NEVER by parsing git stderr
+    (locale-independent).  The pin tree is therefore listed ONCE per run
+    (`ls-tree -r --name-only -z`, quotePath off so non-ASCII survives) and
+    each changed path is a set-membership question.
+    """
+    proc = run_cmd(
+        [
+            "git",
+            "-C",
+            top,
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            pin,
+        ]
+    )
+    if proc is None or proc.returncode != 0:
+        return None
+    return {p for p in proc.stdout.split("\0") if p}
+
+
+def diff_line_count(pin_range: str, top: str, rel_path: str) -> int | None:
+    """Added+deleted lines vs the pin; binary counts as 1; None = git failed.
+
+    `--numstat -z` with `core.quotePath=false` (spec: Seam): records are
+    NUL-terminated and paths unquoted, so non-ASCII filenames survive
+    end to end instead of coming back quoted and failing the match.
+    """
+    proc = run_cmd(
+        [
+            "git",
+            "-C",
+            top,
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "-z",
+            pin_range,
+            "--",
+            rel_path,
+        ]
+    )
+    if proc is None or proc.returncode != 0:
+        return None
+    for record in proc.stdout.split("\0"):
+        cells = record.split("\t")
+        if len(cells) >= 3 and cells[2] == rel_path:
+            added = int(cells[0]) if cells[0].isdigit() else 1  # binary "-" = 1
+            deleted = int(cells[1]) if cells[1].isdigit() else 1
+            return added + deleted
+    return None
+
+
+def normalize_ours_dirs(raw: str) -> list[str]:
+    """Strip spaces and `./` prefixes; trailing slashes; drop empties."""
+    out: list[str] = []
+    for d in raw.split(","):
+        d = d.strip().replace("\\", "/")
+        while d.startswith("./"):
+            d = d[2:]
+        d = d.rstrip("/").strip()
+        if d:
+            out.append(d)
+    return out
+
+
+def in_ours_dirs(rel: str, ours_dirs: list[str]) -> bool:
+    """Component-wise prefix match: `ours` never matches `ours-x/...`."""
+    return any(rel == d or rel.startswith(d + "/") for d in ours_dirs)
+
+
+def gate_seam(pin: str, ledger_path: str, ours_dirs: list[str], pin_range: str) -> tuple[int, int]:
+    # Missing/unreadable ledger and parse_ledger raise ConfigError -> exit 2
+    # (fail closed: unreadable/unparseable/non-integer budget).
+    try:
+        ledger_text = Path(ledger_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"fail-closed: cannot read ledger {ledger_path}: {exc}") from exc
+    ledger = parse_ledger(ledger_text, ledger_path)
+
+    top = git_toplevel()
+    if top is None:
+        return die("fail-closed: not a git repository", EXIT_USAGE), 0
+    rel_paths = git_changed_files(pin_range)
+    if rel_paths is None:
+        return die("fail-closed: git diff failed", EXIT_USAGE), 0
+
+    findings: list[str] = []
+    pin_tree = pin_file_set(pin, top)
+    if pin_tree is None:
+        return die("fail-closed: git ls-tree of the pin failed", EXIT_USAGE), 0
+    for rel in rel_paths:
+        if rel in pin_tree:  # upstream file that predates the pin
+            if rel not in ledger:
+                findings.append(f"seam: changed upstream file not in ledger: {rel}")
+                continue
+            used = diff_line_count(pin_range, top, rel)
+            if used is None:
+                return die("fail-closed: git numstat failed", EXIT_USAGE), 0
+            budget = ledger[rel]
+            if used > budget:
+                findings.append(f"seam: {rel}: {used} changed lines exceed ledger budget {budget}")
+        elif rel.endswith(".go"):  # added .go file (the added path is the rename destination)
+            if not in_ours_dirs(rel, ours_dirs):
+                findings.append(f"seam: added .go outside ours-dirs: {rel}")
+
+    for f in findings:
+        print(f)
+    return (EXIT_FINDINGS if findings else EXIT_OK), len(findings)
+
+
+# ----------------------------------------------------------------------
+# gate: yaml (narrow template-injection check, pure regex)
+
+
+KEYVAL_RE = re.compile(r"^([A-Za-z_][\w-]*):\s*(.*)$")
+BULLET_RE = re.compile(r"^(\s*)-\s+")
+JS_CALL_RE = re.compile(r"\beval\s*\(|\bFunction\s*\(")
+
+BASH_TYPES = {"bash", "remote-bash"}
+LIST_SHELL_KEYS = {"commands", "parallel_commands"}
+JS_KEYS = {"condition", "pre_condition"}
+
+# block-scalar header: |, |-, |+, |2, >-, ... (spec: YAML block scalars)
+BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?[0-9]*$|^[|>][0-9]+[+-]?$")
+# | sh / |sh / | bash / |bash at a word boundary; a `||` fallback is NOT a pipe
+PIPE_SHELL = re.compile(r"(?<!\|)\|\s*(?:sh|bash)\b")
+
+
+def strip_yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] in "\"'" and value.endswith(value[0]):
+        value = value[1:-1]
+    return value
+
+
+def shell_type_of(value: str) -> str:
+    """`bash`, `'remote-bash'`, `bash # comment` -> normalized type token."""
+    token = strip_yaml_scalar(value).split("#", 1)[0].strip().split(" ")[0] if value else ""
+    return token.strip("\"'")
+
+
+def template_in_dollar_paren(value: str) -> bool:
+    """True iff `{{` appears INSIDE a `$( ... )` span (nesting scan, spec:
+    YAML).  `echo $(date) > {{O}}/b.txt` is clean (span holds no template);
+    `curl $(x {{T}})` is flagged.  The span scan counts BOTH `$(... openings
+    and bare `(` while inside a span, so nested parens inside a command
+    substitution cannot close the span early:
+    `n=$(grep -E '(a|b)' {{T}})` is caught.  An unterminated span extends to
+    the end of the line (flagged if it holds a template).
+    """
+    depth = 0
+    start = 0
+    i = 0
+    while i < len(value):
+        if value.startswith("$(", i):
+            if depth == 0:
+                start = i
+            depth += 1
+            i += 2
+            continue
+        ch = value[i]
+        if depth > 0 and ch == "(":
+            depth += 1  # bare `(` inside a span nests too
+        elif depth > 0 and ch == ")":
+            depth -= 1
+            if depth == 0 and "{{" in value[start : i + 1]:
+                return True
+        i += 1
+    return depth > 0 and "{{" in value[start:]
+
+
+def template_in_backticks(value: str) -> bool:
+    """True iff `{{` appears INSIDE a `` ` ... ` `` span (pairing scan)."""
+    return any("{{" in span for span in re.findall(r"`([^`]*)`", value))
+
+
+def scan_shell_value(path: str, lineno: int, value: str) -> list[str]:
+    """Spec: YAML — per scan, EVERY LINE of the collected value is checked for
+    `{{` INSIDE a `$(...)`/backtick span (nesting scan, not naive
+    anywhere-in-value matching), `|sh`/`|bash` at a word boundary, and
+    `eval ` as a command prefix (`^\\s*eval\\s` semantics, so a block-scalar
+    body's second line `eval {{p}}` is caught too).
+
+    Plain redirects/composition (`>` `<` `;` single `|` `&&`) with {{…}} are
+    NOT flagged — normal workflows pipe {{Target}} around constantly.
+    """
+    out: list[str] = []
+    scan_lines = value.splitlines() or [value]
+    if any(re.match(r"\s*eval\s", ln) for ln in scan_lines):
+        out.append(f"{path}:{lineno}: shell injection risk: eval as command prefix")
+    if any(template_in_dollar_paren(ln) for ln in scan_lines):
+        out.append(
+            f"{path}:{lineno}: shell injection risk: template interpolation {{...}} "
+            "inside command substitution $(...)"
+        )
+    if any(template_in_backticks(ln) for ln in scan_lines):
+        out.append(
+            f"{path}:{lineno}: shell injection risk: template interpolation {{...}} "
+            "inside backtick substitution"
+        )
+    if any(PIPE_SHELL.search(ln) for ln in scan_lines):
+        out.append(f"{path}:{lineno}: shell injection risk: pipe into sh/bash")
+    return out
+
+
+def read_block_scalar(lines: list[str], key_index: int, key_indent: int) -> tuple[int, str, int]:
+    """Consume a `|`/`>` block-scalar body after lines[key_index].
+
+    Body = every following line that is blank or indented deeper than the
+    key (trailing blanks dropped).  Returns (next_index, joined_body,
+    first_body_lineno).
+    """
+    body: list[str] = []
+    first_ln = None
+    j = key_index + 1
+    while j < len(lines):
+        line = lines[j]
+        if not line.strip():
+            body.append("")
+            j += 1
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        if ind <= key_indent:
+            break
+        if first_ln is None:
+            first_ln = j + 1
+        body.append(line.strip())
+        j += 1
+    while body and not body[-1]:
+        body.pop()
+    return j, "\n".join(body), (first_ln if first_ln is not None else key_index + 2)
+
+
+def check_yaml_file(path: str) -> list[str]:
+    """Step-buffered scan with one scope PER STEP (spec: YAML): every step —
+    including steps nested under `parallel_steps:` lists and a `foreach`
+    step's `step:` key — buffers its own block and decides its `type:` when
+    IT ends, so `command:` may legitimately appear BEFORE `type: bash` and a
+    nested step carries its own type/values and NEVER mutates the enclosing
+    step's state.  Flow-style steps (`- {type: bash, ...}`) are OUT OF SCOPE
+    and produce no findings (spec: YAML).
+
+    Collects `command`/`commands`/`parallel_commands` as inline scalars,
+    inline flow lists, `- ` list items (INCLUDING indentless sequences, i.e.
+    items at the same indent as their key) and `|`/`>` block scalars whose
+    header may carry a trailing comment (`command: | # note`).  Lines INSIDE
+    a collected block-scalar body are DATA — the scan skips past them, they
+    are never parsed as step keys.
+    """
+    findings: list[str] = []
+    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+
+    stack: list[dict] = []  # open step scopes; stack[-1] is the innermost
+
+    def close_top() -> None:
+        """The innermost scope ends here: decide its buffered type and scan."""
+        scope = stack.pop()
+        if scope["type"] in BASH_TYPES:
+            for lineno, value in scope["values"]:
+                findings.extend(scan_shell_value(path, lineno, value))
+
+    def handle_key(scope: dict, key: str, value: str, key_indent: int, lineno: int) -> int | None:
+        """Apply one `key: value` to `scope`.
+
+        A value that is only a comment counts as EMPTY (spec: YAML) and a
+        block-scalar header is honored under ANY key (the body is data — never
+        step keys; JS-field bodies still get the JS regex).
+
+        Returns the index AFTER a block-scalar body when one was consumed
+        (the caller MUST skip to it: body lines are data, never step keys),
+        or None when nothing past this line was consumed.
+        """
+        # A value that is only a comment counts as EMPTY (spec: YAML):
+        # `commands: # setup` opens the list scope, `step: # inner` opens the
+        # child scope — the comment is never a value.
+        if value.startswith("#"):
+            value = ""
+        header = value.split("#", 1)[0].strip() if value else ""
+        if header and BLOCK_SCALAR_RE.match(header):
+            # Block-scalar header under ANY key (`command: |`, `description: |`,
+            # `condition: |`, ...): the body is DATA — never parsed as step
+            # keys — and JS-field bodies still get the JS regex (spec: YAML).
+            nxt, body, body_ln = read_block_scalar(lines, lineno - 1, key_indent)
+            if key in JS_KEYS:
+                if any(JS_CALL_RE.search(ln) for ln in body.splitlines()):
+                    findings.append(f"{path}:{lineno}: dynamic JS eval/Function in {key}: field")
+            elif (key == "command" or key in LIST_SHELL_KEYS) and body:
+                scope["values"].append((body_ln, body))
+            scope["list_key"] = None
+            return nxt
+        if key == "type":
+            scope["type"] = shell_type_of(value)
+            scope["list_key"] = None
+            return None
+        if key == "command" or key in LIST_SHELL_KEYS:
+            if value:  # inline scalar or flow list: commands: [a, b]
+                scope["values"].append((lineno, strip_yaml_scalar(value)))
+                scope["list_key"] = None
+                return None
+            # block list header: `- ` items (possibly indentless) follow
+            scope["list_key"] = key
+            scope["list_indent"] = key_indent
+            return None
+        scope["list_key"] = None
+        if key in JS_KEYS and JS_CALL_RE.search(strip_yaml_scalar(value)):
+            findings.append(f"{path}:{lineno}: dynamic JS eval/Function in {key}: field")
+        return None
+
+    def open_child(indent: int, km: re.Match | None, key_indent: int, lineno: int) -> int | None:
+        """A bullet or mapping nested under a non-shell key opens a CHILD step
+        with its own type/values (parallel_steps items, a foreach `step:`
+        mapping) — it never mutates the enclosing step's state (spec: YAML).
+        """
+        stack.append(
+            {"indent": indent, "type": "", "values": [], "list_key": None, "list_indent": 0}
+        )
+        if km is not None:
+            return handle_key(stack[-1], km.group(1), km.group(2).strip(), key_indent, lineno)
+        return None
+
+    i, nlines = 0, len(lines)
+    while i < nlines:
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        lineno = i + 1
+        bm = BULLET_RE.match(raw)
+        if bm is not None:
+            bindent = len(bm.group(1))
+            content = raw[bm.end() :].strip()
+            km = KEYVAL_RE.match(content)
+            # close every scope this bullet dedents past or sits level with
+            while stack and bindent <= stack[-1]["indent"]:
+                close_top()
+            if stack and stack[-1]["list_key"] is not None and bindent >= stack[-1]["list_indent"]:
+                # one command of a commands:/parallel_commands: list
+                header = content.split("#", 1)[0].strip() if content else ""
+                if header and BLOCK_SCALAR_RE.match(header):
+                    nxt, body, body_ln = read_block_scalar(lines, i, bindent)
+                    if body:
+                        stack[-1]["values"].append((body_ln, body))
+                    i = nxt  # skip past the body: its lines are data
+                    continue
+                if km is not None:  # e.g. `- command: x` inside a step
+                    nxt = handle_key(stack[-1], km.group(1), km.group(2).strip(), bm.end(), lineno)
+                    i = nxt if nxt is not None else i + 1
+                    continue
+                if content.startswith("#"):  # comment-only item: data, never a value
+                    i += 1
+                    continue
+                stack[-1]["values"].append((lineno, strip_yaml_scalar(content)))
+                i += 1
+                continue
+            # nested bullet under a non-shell key: a CHILD step scope; a
+            # top-level bullet: a NEW step (the old one ended above)
+            nxt = open_child(bindent, km, bm.end(), lineno)
+            i = nxt if nxt is not None else i + 1
+            continue
+        # non-bullet line
+        while stack and indent <= stack[-1]["indent"]:
+            close_top()  # dedent below the scope: it ends, line is outer
+        if not stack:
+            i += 1
+            continue
+        top = stack[-1]
+        m = KEYVAL_RE.match(stripped)
+        if m is not None and indent > top["indent"]:
+            key, value = m.group(1), m.group(2).strip()
+            if value.startswith("#"):  # comment-only value counts as EMPTY
+                value = ""
+            if not value and key not in LIST_SHELL_KEYS and key not in JS_KEYS and key != "command":
+                # empty-valued non-shell key (`step:`, `parallel_steps:`):
+                # the mapping nested below opens a CHILD step scope
+                top["list_key"] = None
+                nxt = open_child(indent, None, indent, lineno)
+                i = nxt if nxt is not None else i + 1
+                continue
+            nxt = handle_key(top, key, value, indent, lineno)
+            i = nxt if nxt is not None else i + 1
+            continue
+        i += 1
+    while stack:
+        close_top()  # EOF ends every still-open scope
+    return findings
+
+
+def gate_yaml(paths: list[str] | None) -> tuple[int, int]:
+    targets = expand_paths(paths or ["."], YAML_EXTS) or list(paths or ["."])
+    findings: list[str] = []
+    for path in targets:
+        try:
+            findings.extend(check_yaml_file(path))
+        except OSError as exc:
+            raise ConfigError(f"cannot read yaml path {path}: {exc}") from exc
+    for f in findings:
+        print(f)
+    return (EXIT_FINDINGS if findings else EXIT_OK), len(findings)
+
+
+# ----------------------------------------------------------------------
+# gate: shell
+
+
+def warn_shellcheck_version(binary: str, pins: dict) -> None:
+    """Warn (never fail) if the resolved shellcheck's version drifts from the pin."""
+    pin = pins.get("pins", {}).get("shellcheck")
+    if not isinstance(pin, str) or not pin:
+        return
+    proc = run_cmd([binary, "--version"])
+    if proc is None or proc.returncode != 0:
+        return
+    m = re.search(r"version:\s*(\S+)", proc.stdout)
+    if not m:
+        return
+    got = m.group(1).lstrip("v")
+    want = pin.lstrip("v")
+    if got != want:
+        print(
+            f"gatekit: warning: shellcheck version {m.group(1)} != pinned {pin}",
+            file=sys.stderr,
+        )
+
+
+def gate_shell(paths: list[str] | None, pins: dict) -> tuple[int, int]:
+    targets = expand_paths(paths or ["."], SHELL_EXTS) or list(paths or ["."])
+    binary = os.environ.get("GATEKIT_SHELLCHECK", "shellcheck")
+    warn_shellcheck_version(binary, pins)
+    proc = run_cmd([binary, "--severity=warning", *targets])
+    if proc is None:
+        return die("shellcheck not found (set $GATEKIT_SHELLCHECK or install it)"), 0
+    return emit(proc, "shellcheck")
+
+
+# ----------------------------------------------------------------------
+# gate: dotnet (thin delegate)
+
+
+def has_dotnet_project() -> bool:
+    for _dirpath, dirnames, filenames in os.walk("."):
+        dirnames[:] = sorted(d for d in dirnames if d not in {".git", "bin", "obj", "node_modules"})
+        if any(name.endswith(tuple(DOTNET_EXTS)) for name in filenames):
+            return True
+    return False
+
+
+def has_local_tools_manifest() -> bool:
+    """A dotnet local-tools manifest (dotnet-tools.json) anywhere in the tree."""
+    for _dirpath, dirnames, filenames in os.walk("."):
+        dirnames[:] = sorted(d for d in dirnames if d not in {".git", "bin", "obj", "node_modules"})
+        if "dotnet-tools.json" in filenames:
+            return True
+    return False
+
+
+def gate_dotnet() -> tuple[int, int]:
+    """Thin delegate (spec: .NET).  Skip is decided ONLY by the absence of the
+    dotnet binary or a local-tools manifest — NEVER by parsing tool output
+    ("not found" inside a finding line is a finding, not a skip).  A run that
+    exits 1 with zero counted findings falls under the all-gates
+    zero-findings rule and prints a FAIL line."""
+    if not has_dotnet_project():
+        print("dotnet: skipped (no .NET project)")
+        return EXIT_OK, 0
+    if shutil.which("dotnet") is None:
+        print("dotnet: skipped (dotnet binary not found on PATH)")
+        return EXIT_OK, 0
+    if not has_local_tools_manifest():
+        print("dotnet: skipped (no local-tools manifest)")
+        return EXIT_OK, 0
+    total, exit_code = 0, EXIT_OK
+    for tool in ("sy11a-lint", "sy11a-arch"):
+        proc = run_cmd(["dotnet", "tool", "run", tool, "--", "check"])
+        if proc is None:  # binary vanished mid-run: fail closed
+            return die("dotnet not found on PATH", EXIT_USAGE), 0
+        forward_stderr(proc, tool)
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        for ln in lines:
+            print(ln)
+        total += len(lines)
+        if proc.returncode != 0:
+            exit_code = EXIT_FINDINGS if proc.returncode == 1 else EXIT_USAGE
+    if exit_code == EXIT_FINDINGS and total == 0:
+        print("dotnet: FAIL (exited 1 with zero counted findings)")
+        total = 1
+    return exit_code, total
+
+
+# ----------------------------------------------------------------------
+# gate: all (lean-worker/CI entrypoint)
+
+GATE_ROUTES: list[tuple[str, set[str]]] = [
+    ("python", PYTHON_EXTS),
+    ("go", GO_EXTS),
+    ("yaml", YAML_EXTS),
+    ("shell", SHELL_EXTS),
+]
+
+
+def gate_all(base: str | None, paths: list[str], pins: dict) -> int:
+    # Spec: All — every gate runs against repo-top-relative paths, resolved
+    # against the repo root, NEVER the caller's cwd; a run from a
+    # subdirectory behaves identically.
+    top = git_toplevel()
+    root = Path(top) if top is not None else Path.cwd()
+    os.chdir(root)
+
+    all_exts = PYTHON_EXTS | GO_EXTS | YAML_EXTS | SHELL_EXTS | DOTNET_EXTS
+    if paths:
+        # explicit --paths: directories expand to their matching files
+        # (spec: All); a path set that matches nothing is a usage error.
+        changed = expand_paths(paths, all_exts)
+        if not changed:
+            return die(f"--paths matched no files under the gate masks: {paths}", EXIT_USAGE)
+    else:
+        if base is None:
+            return die("--base is required when --paths is not given", EXIT_USAGE)
+        # deleted files excluded; renames not folded (spec: All)
+        changed_files = git_changed_files(f"{base}...HEAD", diff_filter="ACMR")
+        if changed_files is None:
+            return die("not a git repository (or git diff failed); pass --paths", EXIT_USAGE)
+        changed = changed_files
+    if not changed:
+        print("all: no changed files")
+
+    by_gate: dict[str, list[str]] = {}
+    dotnet_hit = False
+    for f in changed:
+        suffix = Path(f).suffix
+        for gate, exts in GATE_ROUTES:
+            if suffix in exts:
+                by_gate.setdefault(gate, []).append(f)
+        if suffix in DOTNET_EXTS:
+            dotnet_hit = True
+
+    runners = {
+        # staticcheck is NOT part of `all` (spec: never on upstream files,
+        # only on consumer --paths); repo-level vet/build still run.
+        "python": lambda ps: gate_python(ps, pins),
+        "go": lambda ps: gate_go(ps, pins, run_staticcheck=False),
+        "yaml": gate_yaml,
+        "shell": lambda ps: gate_shell(ps, pins),
+    }
+    total, exit_code = 0, EXIT_OK
+    for gate, _exts in GATE_ROUTES:
+        if gate not in by_gate:
+            print(f"{gate}: skip (no changed files)")
+            continue
+        print(f"== gatekit {gate} ==")
+        code, n = runners[gate](by_gate[gate])
+        if code == EXIT_USAGE:
+            return die(f"{gate} gate hit a config error (fail closed)", EXIT_USAGE)
+        if code == EXIT_FINDINGS and n == 0:
+            # a gate that fails with zero counted lines is a SILENT failure -> FAIL
+            print(f"{gate}: FAIL (gate exited 1 with zero counted findings)")
+            n = 1
+        print(f"{gate}: {n} findings")
+        total += n
+        exit_code = max(exit_code, code)
+    if dotnet_hit:
+        print("== gatekit dotnet ==")
+        code, n = gate_dotnet()
+        if code == EXIT_USAGE:
+            return die("dotnet gate hit a config error (fail closed)", EXIT_USAGE)
+        if code == EXIT_FINDINGS and n == 0:
+            # spec: All — a gate that exits 1 with zero counted findings is a
+            # SILENT failure -> FAIL. Applies to EVERY stack gate, dotnet too.
+            print("dotnet: FAIL (gate exited 1 with zero counted findings)")
+            n = 1
+        print(f"dotnet: {n} findings")
+        total += n
+        exit_code = max(exit_code, code)
+    else:
+        print("dotnet: skip (no changed .NET files)")
+
+    if exit_code == EXIT_USAGE:
+        return EXIT_USAGE
+    # the final line is decided from exit_code AND total: a findings-level
+    # exit with a zero count must never print PASS (spec: All)
+    if total or exit_code == EXIT_FINDINGS:
+        print(f"gatekit: FAIL {total} findings")
+        return EXIT_FINDINGS
+    print("gatekit: PASS")
+    return EXIT_OK
+
+
+# ----------------------------------------------------------------------
+# CLI
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gatekit",
+        description=(
+            "Deterministic multi-stack code gates (0=pass, 1=findings, 2=usage/config error)."
+        ),
+    )
+    sub = parser.add_subparsers(dest="gate", metavar="GATE")
+    sub.required = False
+
+    p = sub.add_parser("python", help="ruff format --check + ruff check (pinned)")
+    p.add_argument("--paths", nargs="*", default=None)
+
+    p = sub.add_parser(
+        "go",
+        help="gofmt -l; go vet/build with go.mod; staticcheck on explicit --paths only",
+    )
+    p.add_argument("--paths", nargs="*", default=None)
+
+    p = sub.add_parser("seam", help="fork discipline: ledger coverage, budgets, ours-dirs")
+    p.add_argument("--pin", required=True)
+    p.add_argument("--ledger", default="docs/upstream-patches.md")
+    p.add_argument(
+        "--ours-dirs",
+        default="",
+        help="comma-separated dir prefixes for added .go files",
+    )
+    p.add_argument("--diff", default=None, help="override the pin range (default: <pin>..HEAD)")
+
+    p = sub.add_parser("yaml", help="narrow template-injection regex check for workflow YAML")
+    p.add_argument("--paths", nargs="*", default=None)
+
+    p = sub.add_parser("shell", help="shellcheck --severity=warning")
+    p.add_argument("--paths", nargs="*", default=None)
+
+    sub.add_parser("dotnet", help="delegate to dotnet tool run sy11a-lint / sy11a-arch check")
+
+    p = sub.add_parser("all", help="changed-file union of every gate; final PASS/FAIL line")
+    p.add_argument("--base", default=None)
+    p.add_argument("--paths", nargs="*", default=None)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
+    if args.gate is None:
+        build_parser().print_help()
+        return EXIT_OK
+    try:
+        pins = load_pins()
+        if args.gate == "python":
+            code, _ = gate_python(args.paths, pins)
+        elif args.gate == "go":
+            code, _ = gate_go(args.paths, pins)
+        elif args.gate == "seam":
+            code, _ = gate_seam(
+                args.pin,
+                args.ledger,
+                normalize_ours_dirs(args.ours_dirs),
+                args.diff or f"{args.pin}..HEAD",
+            )
+        elif args.gate == "yaml":
+            code, _ = gate_yaml(args.paths)
+        elif args.gate == "shell":
+            code, _ = gate_shell(args.paths, pins)
+        elif args.gate == "dotnet":
+            code, _ = gate_dotnet()
+        elif args.gate == "all":
+            code = gate_all(args.base, args.paths or [], pins)
+        else:  # pragma: no cover - argparse rejects unknown gates
+            return die(f"unknown gate {args.gate!r}", EXIT_USAGE)
+        return code
+    except ConfigError as exc:
+        return die(str(exc), EXIT_USAGE)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

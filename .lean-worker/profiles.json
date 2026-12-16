@@ -37,7 +37,7 @@
           {
             "name": "ruff-self",
             "command": [
-              "uvx", "ruff@0.17.7", "check", "--config", "configs/ruff.toml", "bin/"
+              "uvx", "ruff@0.17.7", "check", "--config", "configs/ruff.toml", "bin/gatekit"
             ],
             "timeoutMinutes": 5
           }
@@ -90,6 +90,7 @@
         "Bash(cat:*)",
         "Bash(diff:*)",
         "Bash(grep:*)",
+        "Bash(uvx:*)",
         "Bash(python3 bin/gatekit:*)"
       ],
       "maxBudgetUsd": 5

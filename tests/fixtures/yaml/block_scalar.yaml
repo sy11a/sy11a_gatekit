@@ -1,0 +1,7 @@
+name: demo
+steps:
+  - name: s1
+    type: bash
+    command: |
+      echo start
+      $(rm {{T}})

@@ -1,0 +1,5 @@
+name: demo
+steps:
+  - name: s1
+    type: function
+    pre_condition: eval(input)

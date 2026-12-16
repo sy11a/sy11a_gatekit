@@ -1,0 +1,5 @@
+name: demo
+steps:
+  - name: probe
+    type: bash
+    command: echo hello example.com

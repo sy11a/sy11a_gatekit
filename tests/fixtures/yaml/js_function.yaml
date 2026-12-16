@@ -1,0 +1,5 @@
+name: demo
+steps:
+  - name: s1
+    type: function
+    condition: Function("return 1")()
