@@ -19,11 +19,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "stable"
-      - name: dogfood gates (compile + ruff on bin/)
+      - name: dogfood gates (compile + gatekit self-check + suite)
         run: |
           python3 -m py_compile bin/gatekit
-          uvx ruff@0.17.7 check --config configs/ruff.toml bin/
-      - name: self-test suite
-        run: |
-          uvx --from pytest pytest-8 --version || true
-          uv run --with pytest --with pyyaml python -m pytest tests/ -q
+          bin/gatekit python --paths bin/gatekit
+          uvx --from pytest pytest tests/ -q
