@@ -246,3 +246,61 @@ def test_install_shellcheck_malformed_pin_is_usage_error(tmp_path):
     assert p.returncode == 2, p.stdout + p.stderr
     assert "unusable pin" in p.stderr
     assert not (tmp_path / "bin" / "shellcheck").exists()
+
+
+# ---------------------------------------------------------------- f7 pins
+
+
+@needs_uvx
+def test_pyright_nested_config_inner_governs(tmp_path):
+    # Outer pyrightconfig.json disables the unresolved-import error; the inner
+    # pyproject.toml [tool.basedpyright] does not.  The nearest (inner) config
+    # must govern via `-p`; without `-p` the tool loads the outer one -> 0.
+    _write(tmp_path / "outer" / "pyrightconfig.json", '{"reportMissingImports": false}\n')
+    _write(
+        tmp_path / "outer" / "inner" / "pyproject.toml",
+        '[tool.basedpyright]\npythonVersion = "3.12"\n',
+    )
+    _write(tmp_path / "outer" / "inner" / "bad.py", IMPORT_PY)
+    p = gk("pyright", "--paths", "outer/inner/bad.py", cwd=tmp_path)
+    assert p.returncode == 1, p.stdout + p.stderr
+    no_trace(p)
+
+
+def _osv_with_fake_go(tmp_path: Path, rc: int, payload: str):
+    """Force a scanner outcome: a fake `go` first on PATH prints `payload` and
+    exits `rc` (the pinned osv-scanner is invoked via `go run`)."""
+    fakebin = tmp_path / "fakebin"
+    _write(fakebin / "payload.json", payload)
+    _write(fakebin / "go", "#!/bin/sh\ncat \"$(dirname \"$0\")/payload.json\"\nexit " + str(rc) + "\n")
+    (fakebin / "go").chmod(0o755)
+    work = tmp_path / "work"
+    _write(work / "requirements.txt", "six==1.16.0\n")
+    return gk(
+        "osv",
+        "--lock",
+        "requirements.txt",
+        cwd=work,
+        env={"PATH": str(fakebin) + os.pathsep + os.environ["PATH"]},
+    )
+
+
+def test_osv_payload_without_results_key_is_drift(tmp_path):
+    p = _osv_with_fake_go(tmp_path, 0, "{}")
+    assert p.returncode == 2, p.stdout + p.stderr
+    assert p.stdout == ""
+    no_trace(p)
+
+
+def test_osv_rc1_zero_advisories_is_drift(tmp_path):
+    p = _osv_with_fake_go(tmp_path, 1, '{"results": []}')
+    assert p.returncode == 2, p.stdout + p.stderr
+    assert p.stdout == ""
+    no_trace(p)
+
+
+def test_install_script_no_version_literal():
+    text = INSTALLER.read_text(encoding="utf-8")
+    assert not re.search(r"v0\.10\.0", text)
+    assert not re.search(r"\bv\d+\.\d+\.\d+\b", text)
+    assert "[0-9]+" in text  # pin shape check still present

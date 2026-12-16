@@ -50,12 +50,13 @@ PYEOF
     PIN_OBJ_SHA=$(printf '%s\n' "$PIN_INFO" | sed -n '2p')
 fi
 
-# Pin discipline: the exact pinned release (tightened from the loose
-# v[0-9]*.[0-9]*.[0-9]* glob).
-case "$PIN" in
-    v0.10.0) ;;
-    *) echo "install-shellcheck: unusable pin '$PIN' (expected v0.10.0)" >&2; exit 2 ;;
-esac
+# Pin discipline: SHAPE check only (`v<MAJOR>.<MINOR>.<PATCH>`) — versions
+# live ONLY in pins.json, so the script must not hardcode a release; the
+# sha256 verification below enforces the exact pinned tarball.
+printf '%s' "$PIN" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || {
+    echo "install-shellcheck: unusable pin '$PIN' (expected vX.Y.Z)" >&2
+    exit 2
+}
 VERSION=${PIN#v}
 
 if [ -n "${GATEKIT_BIN_DIR:-}" ]; then

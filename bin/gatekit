@@ -296,9 +296,11 @@ def gate_pyright(paths: list[str] | None, pins: dict[str, object], timeout: int)
     (fail closed — a timed-out typecheck is never a pass), and the timeout
     kills the WHOLE process group (uvx -> python wrapper -> node).  When a
     config of either kind is found walking up from the first path, we run
-    from its directory so basedpyright picks that exact config; when none is
-    found we run from the first path's directory — the tool's own upward
-    discovery applies (spec: "else the tool's own discovery").
+    from its directory AND pass it explicitly via `-p <cfg>` — the tool's
+    own discovery may otherwise load a different (outer) config than the
+    one the gate found (spec: "the gate passes it EXPLICITLY"); when none
+    is found we run from the first path's directory — the tool's own
+    upward discovery applies (spec: "else the tool's own discovery").
     """
     if timeout <= 0:
         raise ConfigError(f"--timeout must be a positive number of seconds, got {timeout}")
@@ -314,7 +316,14 @@ def gate_pyright(paths: list[str] | None, pins: dict[str, object], timeout: int)
         first = Path(raw[0]).resolve()
         cwd = first.parent if first.is_file() else first
 
-    argv = [*pinned_argv(pins, "basedpyright"), *targets]
+    # Pass the found config explicitly (spec: "-p <cfg>"): cwd alone is not
+    # enough — pyright's own discovery searches every parent directory for a
+    # pyrightconfig.json first and may load an OUTER config when the nearest
+    # config is a pyproject.toml ([tool.basedpyright]).
+    argv = [*pinned_argv(pins, "basedpyright")]
+    if cfg is not None:
+        argv += ["-p", str(cfg)]
+    argv += targets
     try:
         proc = run_cmd_new_session(argv, cwd=cwd, timeout=timeout)
     except ToolTimeout as exc:
@@ -384,6 +393,10 @@ def parse_osv_json(payload: str) -> list[str]:
     except ValueError as exc:
         raise ConfigError(f"fail-closed: osv JSON payload is not valid JSON: {exc}") from exc
     obj = _osv_dict(data, "payload")
+    if "results" not in obj:
+        # Schema drift is never clean (spec: Advisory): a payload without the
+        # `results` key is not "no findings" — it is an unreadable payload.
+        raise ConfigError("fail-closed: osv JSON payload has no 'results' key (schema drift)")
     out: list[str] = []
     for result in _osv_list(obj, "results"):
         r = _osv_dict(result, "'results' entry")
@@ -407,6 +420,8 @@ def gate_osv(lock: str | None, lock_format: str | None, pins: dict[str, object])
     (fail closed — an empty lockfile or a failed scan must not look clean).
     Scanner return codes (spec: Advisory): 0 and 1 are scan outcomes decided
     from the JSON payload; ANY other rc = exit 2 regardless of the payload.
+    Schema drift is never clean: a payload without the `results` key = exit
+    2, and scanner rc 1 with zero parsed advisories = exit 2.
     """
     if lock is None:
         found = [c for c in LOCK_CANDIDATES if Path(c).is_file()]
@@ -446,6 +461,13 @@ def gate_osv(lock: str | None, lock_format: str | None, pins: dict[str, object])
     findings = parse_osv_json(proc.stdout)
     for ln in findings:
         print(ln)
+    if proc.returncode == 1 and not findings:
+        # Schema drift is never clean (spec: Advisory): rc 1 means the scanner
+        # found vulnerabilities, so zero parsed advisories means the payload
+        # did not survive parsing — fail closed, not pass.
+        return die(
+            "fail-closed: osv-scanner exited 1 (findings reported) but the JSON payload yielded no advisories; stderr above"
+        ), 0
     return (EXIT_FINDINGS if findings else EXIT_OK), len(findings)
 
 
