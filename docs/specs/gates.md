@@ -10,6 +10,7 @@ error), one finding per line on stdout.
 
 - `uvx ruff@<pin> format --check <paths>` then `uvx ruff@<pin> check --output-format
   concise <paths>`, config: nearest ruff.toml (kit default `configs/ruff.toml`).
+  Exit: ruff's own exit status (0/1).
 - Rule families: S,B,TID251,ASYNC,DTZ,PTH,RUF; preview off; E501 off (formatter owns
   layout; long hostile-URL strings would false-trip). S603/S607 allowed only in
   modules matching `**/subprocess_wrapper.py` (per-file-ignores).
@@ -17,9 +18,16 @@ error), one finding per line on stdout.
   NOT in `all`: typechecking is seconds-to-minutes and needs config context.
   Runs `uvx basedpyright@<pin>` on the given paths only (changed files), picks
   the nearest `pyrightconfig.json` walking up from the first path, else none
-  (basedpyright defaults). Exit codes per discipline; a wall timeout (default
+  (basedpyright defaults) — concretely: the gate checks BOTH `pyrightconfig.json`
+  AND `pyproject.toml` (whose `[tool.basedpyright]`/`[tool.pyright]` section
+  counts as config) walking up from the first path; if neither is found, the gate
+  runs basedpyright from the first path's directory and its own upward discovery
+  applies (spec wording: "else the tool's own discovery", not "no config"). Exit
+  codes per discipline; a wall timeout (default
   300s, `--timeout`) = exit 2 with a stderr line (fail closed — a timed-out
-  typecheck is never a pass). Consumers wire it as their own CI step with a warm
+  typecheck is never a pass; the timeout kills the WHOLE process group — uvx
+  spawns a Python wrapper and then node, all must die). Consumers wire it as
+  their own CI step with a warm
   uv cache.
 
 ## Advisory (`gatekit osv [--lock <path>] [--lock-file-format <fmt>]`)
@@ -29,8 +37,9 @@ per-PR (ts-pair-001 verdict): runs the pinned osv-scanner on a lockfile, parses
 JSON output (exit codes NOT trusted — like govulncheck, scan results are in the
 payload). New findings = exit 1 with one line per advisory (`pkg ecosystem@version
 → osv-id`); clean = exit 0; scanner failure/empty lockfile = exit 2 (fail closed;
-empty lockfile must not look clean). Runs nightly/on image build in consumer CI.
-- Exit: ruff's own exit status (0/1).
+empty lockfile must not look clean). Scanner return codes: 0 and 1 are scan
+outcomes decided from the JSON payload; ANY other rc = exit 2. Advisory lines are
+sorted and deduplicated. Runs nightly/on image build in consumer CI.
 
 ## Go (`gatekit go [--paths ...]`)
 
