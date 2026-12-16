@@ -16,9 +16,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from typing import cast
 
 KIT_ROOT = Path(__file__).resolve().parent.parent
+TOOL_PROC = subprocess.CompletedProcess[str]
 EXIT_OK, EXIT_FINDINGS, EXIT_USAGE = 0, 1, 2
 
 PYTHON_EXTS = {".py"}
@@ -36,7 +40,7 @@ def die(msg: str, code: int = EXIT_USAGE) -> int:
     return code
 
 
-def forward_stderr(proc: subprocess.CompletedProcess, tool: str) -> None:
+def forward_stderr(proc: TOOL_PROC, tool: str) -> None:
     """Forward a tool's stderr to our stderr (never counted as findings)."""
     if proc.stderr:
         err = proc.stderr if proc.stderr.endswith("\n") else proc.stderr + "\n"
@@ -44,7 +48,15 @@ def forward_stderr(proc: subprocess.CompletedProcess, tool: str) -> None:
             print(f"{tool}: {ln}", file=sys.stderr)
 
 
-def run_cmd(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess | None:
+class ToolTimeout(Exception):
+    """A pinned tool exceeded its wall timeout (fail closed -> exit 2)."""
+
+
+def run_cmd(
+    argv: list[str],
+    cwd: Path | None = None,
+    timeout: float | None = None,
+) -> TOOL_PROC | None:
     """Run a pinned tool; None means the binary could not be executed.
 
     # noqa is required here: gatekit itself is the one subprocess gateway
@@ -56,25 +68,48 @@ def run_cmd(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedPro
             cwd=None if cwd is None else str(cwd),
             capture_output=True,
             text=True,
+            timeout=timeout,
         )
     except FileNotFoundError:
         return None
+    except subprocess.TimeoutExpired as exc:
+        raise ToolTimeout(f"timed out after {timeout:g}s: {argv[0]}") from exc
 
 
-def load_pins() -> dict:
+def pins_section(pins: dict[str, object], name: str) -> dict[str, object]:
+    """pins.json top-level object (`pins` / `invocations`); {} when absent."""
+    section = pins.get(name)
+    return cast(dict[str, object], section) if isinstance(section, dict) else {}
+
+
+def pin_version(pins: dict[str, object], tool: str) -> str:
+    """The pin's version token: a plain string, or {"version": ...} (annotated
+    pins like osv_scanner carry verification metadata next to the version)."""
+    version: object = pins_section(pins, "pins").get(tool)
+    if isinstance(version, dict):
+        version = cast(dict[str, object], version).get("version")
+    if not isinstance(version, str) or not version:
+        raise ConfigError(f"pins.json has no usable pin for {tool!r}")
+    return version
+
+
+def load_pins() -> dict[str, object]:
     pins_file = KIT_ROOT / "pins.json"
     try:
-        return json.loads(pins_file.read_text(encoding="utf-8"))
+        data = cast("object", json.loads(pins_file.read_text(encoding="utf-8")))
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read pins.json: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError("pins.json is not a JSON object")
+    return cast(dict[str, object], data)
 
 
-def pinned_argv(pins: dict, tool: str) -> list[str]:
+def pinned_argv(pins: dict[str, object], tool: str) -> list[str]:
     """Build argv from pins.json invocations template, e.g. 'uvx ruff@{pin}'."""
-    version = pins.get("pins", {}).get(tool)
-    template = pins.get("invocations", {}).get(tool)
-    if not isinstance(version, str) or not version or not isinstance(template, str):
-        raise ConfigError(f"pins.json has no usable pin/invocation for {tool!r}")
+    version = pin_version(pins, tool)
+    template: object = pins_section(pins, "invocations").get(tool)
+    if not isinstance(template, str):
+        raise ConfigError(f"pins.json has no usable invocation for {tool!r}")
     return shlex.split(template.replace("{pin}", version))
 
 
@@ -99,7 +134,7 @@ def expand_paths(paths: list[str], exts: set[str]) -> list[str]:
     return out
 
 
-def emit(proc: subprocess.CompletedProcess | None, tool: str) -> tuple[int, int]:
+def emit(proc: TOOL_PROC | None, tool: str) -> tuple[int, int]:
     """Print a tool's stdout (one finding per line); return (mapped_exit, n_lines).
 
     Tool stderr is forwarded to stderr and NEVER counted as a finding.
@@ -132,7 +167,7 @@ def resolve_ruff_config() -> str | None:
     raise ConfigError("no ruff.toml in cwd and kit configs/ruff.toml is missing")
 
 
-def gate_python(paths: list[str] | None, pins: dict) -> tuple[int, int]:
+def gate_python(paths: list[str] | None, pins: dict[str, object]) -> tuple[int, int]:
     targets = expand_paths(paths or ["."], PYTHON_EXTS) or list(paths or ["."])
     config = resolve_ruff_config()
     base = pinned_argv(pins, "ruff")
@@ -175,6 +210,160 @@ def gate_python(paths: list[str] | None, pins: dict) -> tuple[int, int]:
     n_total = total + n
     exit_code = EXIT_FINDINGS if (code == EXIT_FINDINGS or n_total) else EXIT_OK
     return exit_code, n_total
+
+
+# ----------------------------------------------------------------------
+# gate: pyright (SEPARATE from `all` — spec: Python, basedpyright paragraph)
+
+PYRIGHT_SUMMARY_RE = re.compile(r"^\d+ (error|warning|information|syntax)")
+
+
+def find_nearest_pyrightconfig(first_path: str) -> Path | None:
+    """Nearest pyrightconfig.json walking up from the first path (spec:
+    Python); None = none found, basedpyright defaults apply."""
+    start = Path(first_path).resolve()
+    if start.is_file():
+        start = start.parent
+    for cand in (start, *start.parents):
+        cfg = cand / "pyrightconfig.json"
+        if cfg.is_file():
+            return cfg
+    return None
+
+
+def gate_pyright(paths: list[str] | None, pins: dict[str, object], timeout: int) -> tuple[int, int]:
+    """basedpyright on the given (changed) paths only.
+
+    Exit discipline per spec; a wall timeout = exit 2 with a stderr line
+    (fail closed — a timed-out typecheck is never a pass).  When a
+    pyrightconfig.json is found walking up from the first path, we run from
+    its directory so basedpyright picks that exact config.
+    """
+    if timeout <= 0:
+        raise ConfigError(f"--timeout must be a positive number of seconds, got {timeout}")
+    raw = paths or ["."]
+    for p in raw:
+        if not Path(p).exists():
+            raise ConfigError(f"path does not exist: {p}")
+    cfg = find_nearest_pyrightconfig(raw[0])
+    if cfg is not None:
+        cwd = cfg.parent
+        targets = [str(Path(p).resolve()) for p in raw]
+    else:
+        cwd = None
+        targets = raw
+
+    argv = [*pinned_argv(pins, "basedpyright"), *targets]
+    try:
+        proc = run_cmd(argv, cwd=cwd, timeout=timeout)
+    except ToolTimeout as exc:
+        return die(f"pyright: {exc} (fail closed: a timed-out typecheck is never a pass)"), 0
+    if proc is None:
+        return die("basedpyright (uvx) not found on PATH", EXIT_USAGE), 0
+    forward_stderr(proc, "basedpyright")
+    lines = [
+        ln for ln in proc.stdout.splitlines() if ln.strip() and not PYRIGHT_SUMMARY_RE.match(ln)
+    ]
+    for ln in lines:
+        print(ln)
+    exit_code = (
+        EXIT_OK if proc.returncode == 0 else (EXIT_FINDINGS if proc.returncode == 1 else EXIT_USAGE)
+    )
+    return exit_code, len(lines)
+
+
+# ----------------------------------------------------------------------
+# gate: osv (advisory — never in `all`, spec: Advisory)
+
+LOCK_CANDIDATES = (
+    "uv.lock",
+    "requirements.txt",
+    "package-lock.json",
+    "Cargo.lock",
+    "go.mod",
+)
+
+
+def parse_osv_json(payload: str) -> list[str]:
+    """One advisory line per (package, vuln): `pkg ecosystem@version → osv-id`.
+
+    osv-scanner's own exit codes are NOT trusted (spec: Advisory — like
+    govulncheck, the scan results live in the JSON payload).
+    """
+    data = cast("object", json.loads(payload))
+    if not isinstance(data, dict):
+        raise ValueError("osv JSON payload is not an object")
+    obj = cast(dict[str, object], data)
+    out: list[str] = []
+    for result in cast(list[object], obj.get("results", [])):
+        if not isinstance(result, dict):
+            continue
+        r = cast(dict[str, object], result)
+        for pkg in cast(list[object], r.get("packages", [])):
+            if not isinstance(pkg, dict):
+                continue
+            p = cast(dict[str, object], pkg)
+            info = cast(dict[str, object], p.get("package", {}))
+            name = info.get("name", "?")
+            eco = info.get("ecosystem", "?")
+            ver = info.get("version", "?")
+            vulns = cast(list[object], p.get("vulnerabilities", []) or [])
+            for vuln in vulns:
+                if not isinstance(vuln, dict):
+                    continue
+                vid = cast(dict[str, object], vuln).get("id", "?")
+                out.append(f"{name} {eco}@{ver} → {vid}")
+    return out
+
+
+def gate_osv(lock: str | None, lock_format: str | None, pins: dict[str, object]) -> tuple[int, int]:
+    """Advisory vulnerability scan of one lockfile.
+
+    Clean payload = 0; new findings = 1 with one line per advisory; scanner
+    failure / empty lockfile = 2 (fail closed — an empty lockfile must not
+    look clean).
+    """
+    if lock is None:
+        found = [c for c in LOCK_CANDIDATES if Path(c).is_file()]
+        if not found:
+            raise ConfigError("no --lock given and no known lockfile in cwd")
+        lock = found[0]
+    path = Path(lock)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise ConfigError(f"cannot read lockfile {lock}: {exc}") from exc
+    # Empty lockfile must not look clean (spec: Advisory): no meaningful
+    # (non-blank, non-comment) line = empty -> exit 2.
+    if not any(ln.strip() and not ln.lstrip().startswith("#") for ln in text.splitlines()):
+        raise ConfigError(f"fail-closed: empty lockfile {lock}")
+
+    # Verified against osv-scanner v2.7.1: explicit parser goes BEFORE the
+    # path (`-L <format>:<path>`); path-first ordering mis-resolves.
+    lock_arg = f"{path}" if lock_format is None else f"{lock_format}:{path}"
+    argv = [
+        *pinned_argv(pins, "osv_scanner"),
+        "scan",
+        "source",
+        "--format=json",
+        f"-L={lock_arg}",
+    ]
+    proc = run_cmd(argv)
+    if proc is None:
+        return die("osv-scanner invocation failed (go missing on PATH?)", EXIT_USAGE), 0
+    forward_stderr(proc, "osv-scanner")
+    try:
+        findings = parse_osv_json(proc.stdout)
+    except ValueError:
+        return (
+            die(
+                f"fail-closed: osv-scanner produced no parseable JSON (exit {proc.returncode}); stderr above"
+            ),
+            0,
+        )
+    for ln in findings:
+        print(ln)
+    return (EXIT_FINDINGS if findings else EXIT_OK), len(findings)
 
 
 # ----------------------------------------------------------------------
@@ -224,7 +413,9 @@ def staticcheck_patterns(paths: list[str]) -> list[str]:
     return sorted(pats)
 
 
-def gate_go(paths: list[str] | None, pins: dict, run_staticcheck: bool = True) -> tuple[int, int]:
+def gate_go(
+    paths: list[str] | None, pins: dict[str, object], run_staticcheck: bool = True
+) -> tuple[int, int]:
     targets = expand_paths(paths or ["."], GO_EXTS) or list(paths or ["."])
     total = 0
 
@@ -551,7 +742,7 @@ def template_in_dollar_paren(value: str) -> bool:
 
 def template_in_backticks(value: str) -> bool:
     """True iff `{{` appears INSIDE a `` ` ... ` `` span (pairing scan)."""
-    return any("{{" in span for span in re.findall(r"`([^`]*)`", value))
+    return any("{{" in span.group(1) for span in re.finditer(r"`([^`]*)`", value))
 
 
 def scan_shell_value(path: str, lineno: int, value: str) -> list[str]:
@@ -570,13 +761,11 @@ def scan_shell_value(path: str, lineno: int, value: str) -> list[str]:
         out.append(f"{path}:{lineno}: shell injection risk: eval as command prefix")
     if any(template_in_dollar_paren(ln) for ln in scan_lines):
         out.append(
-            f"{path}:{lineno}: shell injection risk: template interpolation {{...}} "
-            "inside command substitution $(...)"
+            f"{path}:{lineno}: shell injection risk: template interpolation {{...}} inside command substitution $(...)"
         )
     if any(template_in_backticks(ln) for ln in scan_lines):
         out.append(
-            f"{path}:{lineno}: shell injection risk: template interpolation {{...}} "
-            "inside backtick substitution"
+            f"{path}:{lineno}: shell injection risk: template interpolation {{...}} inside backtick substitution"
         )
     if any(PIPE_SHELL.search(ln) for ln in scan_lines):
         out.append(f"{path}:{lineno}: shell injection risk: pipe into sh/bash")
@@ -607,8 +796,20 @@ def read_block_scalar(lines: list[str], key_index: int, key_indent: int) -> tupl
         body.append(line.strip())
         j += 1
     while body and not body[-1]:
-        body.pop()
+        del body[-1]
     return j, "\n".join(body), (first_ln if first_ln is not None else key_index + 2)
+
+
+class StepScope:
+    """One buffered YAML step scope (spec: YAML — every step owns its type
+    and values; a nested step never mutates the enclosing step's state)."""
+
+    def __init__(self, indent: int) -> None:
+        self.indent: int = indent
+        self.type: str = ""
+        self.values: list[tuple[int, str]] = []
+        self.list_key: str | None = None
+        self.list_indent: int = 0
 
 
 def check_yaml_file(path: str) -> list[str]:
@@ -630,16 +831,18 @@ def check_yaml_file(path: str) -> list[str]:
     findings: list[str] = []
     lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
 
-    stack: list[dict] = []  # open step scopes; stack[-1] is the innermost
+    stack: list[StepScope] = []  # open step scopes; stack[-1] is the innermost
 
     def close_top() -> None:
         """The innermost scope ends here: decide its buffered type and scan."""
         scope = stack.pop()
-        if scope["type"] in BASH_TYPES:
-            for lineno, value in scope["values"]:
+        if scope.type in BASH_TYPES:
+            for lineno, value in scope.values:
                 findings.extend(scan_shell_value(path, lineno, value))
 
-    def handle_key(scope: dict, key: str, value: str, key_indent: int, lineno: int) -> int | None:
+    def handle_key(
+        scope: StepScope, key: str, value: str, key_indent: int, lineno: int
+    ) -> int | None:
         """Apply one `key: value` to `scope`.
 
         A value that is only a comment counts as EMPTY (spec: YAML) and a
@@ -665,35 +868,35 @@ def check_yaml_file(path: str) -> list[str]:
                 if any(JS_CALL_RE.search(ln) for ln in body.splitlines()):
                     findings.append(f"{path}:{lineno}: dynamic JS eval/Function in {key}: field")
             elif (key == "command" or key in LIST_SHELL_KEYS) and body:
-                scope["values"].append((body_ln, body))
-            scope["list_key"] = None
+                scope.values.append((body_ln, body))
+            scope.list_key = None
             return nxt
         if key == "type":
-            scope["type"] = shell_type_of(value)
-            scope["list_key"] = None
+            scope.type = shell_type_of(value)
+            scope.list_key = None
             return None
         if key == "command" or key in LIST_SHELL_KEYS:
             if value:  # inline scalar or flow list: commands: [a, b]
-                scope["values"].append((lineno, strip_yaml_scalar(value)))
-                scope["list_key"] = None
+                scope.values.append((lineno, strip_yaml_scalar(value)))
+                scope.list_key = None
                 return None
             # block list header: `- ` items (possibly indentless) follow
-            scope["list_key"] = key
-            scope["list_indent"] = key_indent
+            scope.list_key = key
+            scope.list_indent = key_indent
             return None
-        scope["list_key"] = None
+        scope.list_key = None
         if key in JS_KEYS and JS_CALL_RE.search(strip_yaml_scalar(value)):
             findings.append(f"{path}:{lineno}: dynamic JS eval/Function in {key}: field")
         return None
 
-    def open_child(indent: int, km: re.Match | None, key_indent: int, lineno: int) -> int | None:
+    def open_child(
+        indent: int, km: re.Match[str] | None, key_indent: int, lineno: int
+    ) -> int | None:
         """A bullet or mapping nested under a non-shell key opens a CHILD step
         with its own type/values (parallel_steps items, a foreach `step:`
         mapping) — it never mutates the enclosing step's state (spec: YAML).
         """
-        stack.append(
-            {"indent": indent, "type": "", "values": [], "list_key": None, "list_indent": 0}
-        )
+        stack.append(StepScope(indent))
         if km is not None:
             return handle_key(stack[-1], km.group(1), km.group(2).strip(), key_indent, lineno)
         return None
@@ -713,15 +916,15 @@ def check_yaml_file(path: str) -> list[str]:
             content = raw[bm.end() :].strip()
             km = KEYVAL_RE.match(content)
             # close every scope this bullet dedents past or sits level with
-            while stack and bindent <= stack[-1]["indent"]:
+            while stack and bindent <= stack[-1].indent:
                 close_top()
-            if stack and stack[-1]["list_key"] is not None and bindent >= stack[-1]["list_indent"]:
+            if stack and stack[-1].list_key is not None and bindent >= stack[-1].list_indent:
                 # one command of a commands:/parallel_commands: list
                 header = content.split("#", 1)[0].strip() if content else ""
                 if header and BLOCK_SCALAR_RE.match(header):
                     nxt, body, body_ln = read_block_scalar(lines, i, bindent)
                     if body:
-                        stack[-1]["values"].append((body_ln, body))
+                        stack[-1].values.append((body_ln, body))
                     i = nxt  # skip past the body: its lines are data
                     continue
                 if km is not None:  # e.g. `- command: x` inside a step
@@ -731,7 +934,7 @@ def check_yaml_file(path: str) -> list[str]:
                 if content.startswith("#"):  # comment-only item: data, never a value
                     i += 1
                     continue
-                stack[-1]["values"].append((lineno, strip_yaml_scalar(content)))
+                stack[-1].values.append((lineno, strip_yaml_scalar(content)))
                 i += 1
                 continue
             # nested bullet under a non-shell key: a CHILD step scope; a
@@ -740,21 +943,21 @@ def check_yaml_file(path: str) -> list[str]:
             i = nxt if nxt is not None else i + 1
             continue
         # non-bullet line
-        while stack and indent <= stack[-1]["indent"]:
+        while stack and indent <= stack[-1].indent:
             close_top()  # dedent below the scope: it ends, line is outer
         if not stack:
             i += 1
             continue
         top = stack[-1]
         m = KEYVAL_RE.match(stripped)
-        if m is not None and indent > top["indent"]:
+        if m is not None and indent > top.indent:
             key, value = m.group(1), m.group(2).strip()
             if value.startswith("#"):  # comment-only value counts as EMPTY
                 value = ""
             if not value and key not in LIST_SHELL_KEYS and key not in JS_KEYS and key != "command":
                 # empty-valued non-shell key (`step:`, `parallel_steps:`):
                 # the mapping nested below opens a CHILD step scope
-                top["list_key"] = None
+                top.list_key = None
                 nxt = open_child(indent, None, indent, lineno)
                 i = nxt if nxt is not None else i + 1
                 continue
@@ -784,9 +987,9 @@ def gate_yaml(paths: list[str] | None) -> tuple[int, int]:
 # gate: shell
 
 
-def warn_shellcheck_version(binary: str, pins: dict) -> None:
+def warn_shellcheck_version(binary: str, pins: dict[str, object]) -> None:
     """Warn (never fail) if the resolved shellcheck's version drifts from the pin."""
-    pin = pins.get("pins", {}).get("shellcheck")
+    pin: object = pins_section(pins, "pins").get("shellcheck")
     if not isinstance(pin, str) or not pin:
         return
     proc = run_cmd([binary, "--version"])
@@ -804,7 +1007,7 @@ def warn_shellcheck_version(binary: str, pins: dict) -> None:
         )
 
 
-def gate_shell(paths: list[str] | None, pins: dict) -> tuple[int, int]:
+def gate_shell(paths: list[str] | None, pins: dict[str, object]) -> tuple[int, int]:
     targets = expand_paths(paths or ["."], SHELL_EXTS) or list(paths or ["."])
     binary = os.environ.get("GATEKIT_SHELLCHECK", "shellcheck")
     warn_shellcheck_version(binary, pins)
@@ -879,7 +1082,7 @@ GATE_ROUTES: list[tuple[str, set[str]]] = [
 ]
 
 
-def gate_all(base: str | None, paths: list[str], pins: dict) -> int:
+def gate_all(base: str | None, paths: list[str], pins: dict[str, object]) -> int:
     # Spec: All — every gate runs against repo-top-relative paths, resolved
     # against the repo root, NEVER the caller's cwd; a run from a
     # subdirectory behaves identically.
@@ -915,13 +1118,13 @@ def gate_all(base: str | None, paths: list[str], pins: dict) -> int:
         if suffix in DOTNET_EXTS:
             dotnet_hit = True
 
-    runners = {
+    runners: dict[str, Callable[[list[str]], tuple[int, int]]] = {
         # staticcheck is NOT part of `all` (spec: never on upstream files,
         # only on consumer --paths); repo-level vet/build still run.
-        "python": lambda ps: gate_python(ps, pins),
-        "go": lambda ps: gate_go(ps, pins, run_staticcheck=False),
+        "python": partial(gate_python, pins=pins),
+        "go": partial(gate_go, pins=pins, run_staticcheck=False),
         "yaml": gate_yaml,
-        "shell": lambda ps: gate_shell(ps, pins),
+        "shell": partial(gate_shell, pins=pins),
     }
     total, exit_code = 0, EXIT_OK
     for gate, _exts in GATE_ROUTES:
@@ -981,66 +1184,96 @@ def build_parser() -> argparse.ArgumentParser:
     sub.required = False
 
     p = sub.add_parser("python", help="ruff format --check + ruff check (pinned)")
-    p.add_argument("--paths", nargs="*", default=None)
+    _: object = p.add_argument("--paths", nargs="*", default=None)
+
+    p = sub.add_parser(
+        "pyright",
+        help="basedpyright on given paths (separate gate, NOT in `all`); timeout -> exit 2",
+    )
+    _ = p.add_argument("--paths", nargs="*", default=None)
+    _ = p.add_argument(
+        "--timeout", type=int, default=300, help="wall timeout seconds (default 300)"
+    )
+
+    p = sub.add_parser(
+        "osv",
+        help="advisory dependency-vulnerability scan of a lockfile (JSON payload decides)",
+    )
+    _ = p.add_argument(
+        "--lock", default=None, help="path to the lockfile (default: autodetect in cwd)"
+    )
+    _ = p.add_argument(
+        "--lock-file-format", default=None, help="explicit lockfile format for the scanner"
+    )
 
     p = sub.add_parser(
         "go",
         help="gofmt -l; go vet/build with go.mod; staticcheck on explicit --paths only",
     )
-    p.add_argument("--paths", nargs="*", default=None)
+    _ = p.add_argument("--paths", nargs="*", default=None)
 
     p = sub.add_parser("seam", help="fork discipline: ledger coverage, budgets, ours-dirs")
-    p.add_argument("--pin", required=True)
-    p.add_argument("--ledger", default="docs/upstream-patches.md")
-    p.add_argument(
+    _ = p.add_argument("--pin", required=True)
+    _ = p.add_argument("--ledger", default="docs/upstream-patches.md")
+    _ = p.add_argument(
         "--ours-dirs",
         default="",
         help="comma-separated dir prefixes for added .go files",
     )
-    p.add_argument("--diff", default=None, help="override the pin range (default: <pin>..HEAD)")
+    _ = p.add_argument("--diff", default=None, help="override the pin range (default: <pin>..HEAD)")
 
     p = sub.add_parser("yaml", help="narrow template-injection regex check for workflow YAML")
-    p.add_argument("--paths", nargs="*", default=None)
+    _ = p.add_argument("--paths", nargs="*", default=None)
 
     p = sub.add_parser("shell", help="shellcheck --severity=warning")
-    p.add_argument("--paths", nargs="*", default=None)
+    _ = p.add_argument("--paths", nargs="*", default=None)
 
-    sub.add_parser("dotnet", help="delegate to dotnet tool run sy11a-lint / sy11a-arch check")
+    _ = sub.add_parser("dotnet", help="delegate to dotnet tool run sy11a-lint / sy11a-arch check")
 
     p = sub.add_parser("all", help="changed-file union of every gate; final PASS/FAIL line")
-    p.add_argument("--base", default=None)
-    p.add_argument("--paths", nargs="*", default=None)
+    _ = p.add_argument("--base", default=None)
+    _ = p.add_argument("--paths", nargs="*", default=None)
     return parser
 
 
 def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
-    if args.gate is None:
+    gate = cast("str | None", args.gate)
+    if gate is None:
         build_parser().print_help()
         return EXIT_OK
     try:
         pins = load_pins()
-        if args.gate == "python":
-            code, _ = gate_python(args.paths, pins)
-        elif args.gate == "go":
-            code, _ = gate_go(args.paths, pins)
-        elif args.gate == "seam":
+        if gate == "python":
+            code, _ = gate_python(cast("list[str] | None", args.paths), pins)
+        elif gate == "pyright":
+            timeout = cast("int", args.timeout)
+            code, _ = gate_pyright(cast("list[str] | None", args.paths), pins, timeout)
+        elif gate == "osv":
+            lock = cast("str | None", args.lock)
+            lock_format = cast("str | None", args.lock_file_format)
+            code, _ = gate_osv(lock, lock_format, pins)
+        elif gate == "go":
+            code, _ = gate_go(cast("list[str] | None", args.paths), pins)
+        elif gate == "seam":
+            pin = cast("str", args.pin)
             code, _ = gate_seam(
-                args.pin,
-                args.ledger,
-                normalize_ours_dirs(args.ours_dirs),
-                args.diff or f"{args.pin}..HEAD",
+                pin,
+                cast("str", args.ledger),
+                normalize_ours_dirs(cast("str", args.ours_dirs)),
+                cast("str", args.diff or f"{pin}..HEAD"),
             )
-        elif args.gate == "yaml":
-            code, _ = gate_yaml(args.paths)
-        elif args.gate == "shell":
-            code, _ = gate_shell(args.paths, pins)
-        elif args.gate == "dotnet":
+        elif gate == "yaml":
+            code, _ = gate_yaml(cast("list[str] | None", args.paths))
+        elif gate == "shell":
+            code, _ = gate_shell(cast("list[str] | None", args.paths), pins)
+        elif gate == "dotnet":
             code, _ = gate_dotnet()
-        elif args.gate == "all":
-            code = gate_all(args.base, args.paths or [], pins)
+        elif gate == "all":
+            base = cast("str | None", args.base)
+            code = gate_all(base, cast("list[str] | None", args.paths) or [], pins)
         else:  # pragma: no cover - argparse rejects unknown gates
-            return die(f"unknown gate {args.gate!r}", EXIT_USAGE)
+            return die(f"unknown gate {gate!r}", EXIT_USAGE)
         return code
     except ConfigError as exc:
         return die(str(exc), EXIT_USAGE)

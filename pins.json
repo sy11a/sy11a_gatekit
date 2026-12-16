@@ -5,7 +5,7 @@
     "basedpyright": "1.40.2",
     "staticcheck": "2026.2.2",
     "shellcheck": "v0.10.0",
-    "osv_scanner": { "version": "v2.7.1", "verified": false, "note": "GLM claim, not empirically verified yet - advisory gate must not wire until verified" }
+    "osv_scanner": { "version": "v2.7.1", "verified": true, "note": "verified 2026-12-16 through the gate: real scan with real advisories; v2.7.1 has NO --lock-file flag - invocation is 'scan source --format=json -L <fmt>:<path>' (parser prefix BEFORE path, verified empirically)" }
   },
   "invocations": {
     "ruff": "uvx ruff@{pin}",

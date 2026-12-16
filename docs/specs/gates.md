@@ -13,8 +13,23 @@ error), one finding per line on stdout.
 - Rule families: S,B,TID251,ASYNC,DTZ,PTH,RUF; preview off; E501 off (formatter owns
   layout; long hostile-URL strings would false-trip). S603/S607 allowed only in
   modules matching `**/subprocess_wrapper.py` (per-file-ignores).
-- basedpyright is NOT in the fast gate path: it runs scoped (consumer repos opt in
-  via `gatekit pyright --paths`) because a cold run is seconds-to-minutes.
+- basedpyright (`gatekit pyright --paths ...`) is a SEPARATE gate, deliberately
+  NOT in `all`: typechecking is seconds-to-minutes and needs config context.
+  Runs `uvx basedpyright@<pin>` on the given paths only (changed files), picks
+  the nearest `pyrightconfig.json` walking up from the first path, else none
+  (basedpyright defaults). Exit codes per discipline; a wall timeout (default
+  300s, `--timeout`) = exit 2 with a stderr line (fail closed — a timed-out
+  typecheck is never a pass). Consumers wire it as their own CI step with a warm
+  uv cache.
+
+## Advisory (`gatekit osv [--lock <path>] [--lock-file-format <fmt>]`)
+
+Dependency-vulnerability scan, advisory class — never in `all`, never blocking
+per-PR (ts-pair-001 verdict): runs the pinned osv-scanner on a lockfile, parses
+JSON output (exit codes NOT trusted — like govulncheck, scan results are in the
+payload). New findings = exit 1 with one line per advisory (`pkg ecosystem@version
+→ osv-id`); clean = exit 0; scanner failure/empty lockfile = exit 2 (fail closed;
+empty lockfile must not look clean). Runs nightly/on image build in consumer CI.
 - Exit: ruff's own exit status (0/1).
 
 ## Go (`gatekit go [--paths ...]`)
