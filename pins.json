@@ -1,0 +1,23 @@
+{
+  "comment": "One place for tool versions. Every pin must be empirically verified (tool runs and prints its version) before a gate may use it; unverified pins must not ship in gates. Pins are the ONLY place versions live - gates read this file.",
+  "pins": {
+    "ruff": "0.17.7",
+    "basedpyright": "1.40.2",
+    "staticcheck": "2026.2.2",
+    "shellcheck": "v0.10.0",
+    "osv_scanner": { "version": "v2.7.1", "verified": false, "note": "GLM claim, not empirically verified yet - advisory gate must not wire until verified" }
+  },
+  "invocations": {
+    "ruff": "uvx ruff@{pin}",
+    "basedpyright": "uvx basedpyright@{pin}",
+    "staticcheck": "go run honnef.co/go/tools/cmd/staticcheck@{pin}",
+    "shellcheck": "pre-installed binary on PATH (bootstrap: tools/install-shellcheck.sh downloads the pinned release)",
+    "osv_scanner": "go run github.com/google/osv-scanner/v2/cmd/osv-scanner@{pin}"
+  },
+  "verified": {
+    "ruff": "2026-12-16 uvx ruff@0.17.7 --version",
+    "basedpyright": "2026-12-16 uvx basedpyright@1.40.2 --version (pyright 1.1.414)",
+    "staticcheck": "2026-12-16 pkg.go.dev honnef.co/go/tools v0.8.2 == 2026.2.2 (opus verdict ts-pair-002); not yet run on desk",
+    "shellcheck": "not yet run on desk; v0.10.0 is the last upstream stable"
+  }
+}

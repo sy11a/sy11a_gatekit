@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.lean-worker/inbox/
+.lean-worker/runs/
+.lean-worker/system/
+.lean-worker/runs.jsonl
+.lean-worker/handoff.md
+docs/handoff/

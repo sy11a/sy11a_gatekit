@@ -1,0 +1,22 @@
+# Ruff default config for sy11a desk python (ts-pair-001 verdict).
+# Consumers copy or extend; gatekit never edits a consumer's config.
+
+target-version = "py312"
+preview = false
+line-length = 100
+
+[lint]
+select = ["S", "B", "TID251", "ASYNC", "DTZ", "PTH", "RUF"]
+ignore = ["E501"]  # formatter owns layout; long hostile-URL strings would false-trip
+
+[lint.flake8-tidy-imports.banned-api]
+"pickle".msg = "banned: use json/msgspec at the boundary (D8)"
+"eval".msg = "banned: no dynamic eval"
+"marshal".msg = "banned"
+"yaml.load".msg = "banned: yaml.load is unsafe; use yaml.safe_load or msgspec"
+
+[lint.per-file-ignores]
+"**/subprocess_wrapper.py" = ["S603", "S607"]  # the one subprocess gateway module
+
+[format]
+# ruff format defaults; every minor ruff bump = its own reformat PR (pins discipline)

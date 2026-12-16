@@ -1,0 +1,98 @@
+{
+  "defaultProfile": "code-glm",
+  "profiles": {
+    "code-glm": {
+      "model": "zai-coding-plan/glm-5.3-flash",
+      "effort": "medium",
+      "tools": [
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(mkdir:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(sort)",
+        "Bash(grep:*)",
+        "Bash(python3 -m py_compile:*)",
+        "Bash(python3 bin/gatekit:*)",
+        "Bash(chmod +x:*)"
+      ],
+      "maxBudgetUsd": 5,
+      "gate": {
+        "commands": [
+          {
+            "name": "compile",
+            "command": ["python3", "-m", "py_compile", "bin/gatekit"],
+            "timeoutMinutes": 2
+          },
+          {
+            "name": "ruff-self",
+            "command": [
+              "uvx", "ruff@0.17.7", "check", "--config", "configs/ruff.toml", "bin/"
+            ],
+            "timeoutMinutes": 5
+          }
+        ],
+        "onFail": "retryWriter"
+      }
+    },
+    "tests-claude": {
+      "model": "sonnet",
+      "effort": "medium",
+      "tools": [
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(grep:*)",
+        "Bash(python3 -m pytest:*)",
+        "Bash(python3 bin/gatekit:*)",
+        "Bash(uvx:*)"
+      ],
+      "maxBudgetUsd": 5
+    },
+    "review-claude": {
+      "model": "opus",
+      "effort": "medium",
+      "tools": [
+        "Read",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(git show:*)",
+        "Bash(ls:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(cat:*)",
+        "Bash(diff:*)",
+        "Bash(grep:*)",
+        "Bash(python3 bin/gatekit:*)"
+      ],
+      "maxBudgetUsd": 5
+    }
+  }
+}
