@@ -14,8 +14,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -74,6 +76,43 @@ def run_cmd(
         return None
     except subprocess.TimeoutExpired as exc:
         raise ToolTimeout(f"timed out after {timeout:g}s: {argv[0]}") from exc
+
+
+def run_cmd_new_session(
+    argv: list[str],
+    cwd: Path | None = None,
+    timeout: float | None = None,
+) -> TOOL_PROC | None:
+    """Run a tool in its OWN process group and kill the whole group on timeout.
+
+    uvx spawns a Python wrapper which spawns node (spec: Python — the timeout
+    kills the WHOLE process group, all must die).  On timeout the group gets
+    SIGKILL, the children are reaped, and ToolTimeout is raised (fail closed).
+    """
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - constant argv built from pins.json only
+            argv,
+            cwd=None if cwd is None else str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        return None
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # group already gone
+        try:
+            out, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        raise ToolTimeout(f"timed out after {timeout:g}s: {argv[0]}") from None
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def pins_section(pins: dict[str, object], name: str) -> dict[str, object]:
@@ -218,16 +257,35 @@ def gate_python(paths: list[str] | None, pins: dict[str, object]) -> tuple[int, 
 PYRIGHT_SUMMARY_RE = re.compile(r"^\d+ (error|warning|information|syntax)")
 
 
-def find_nearest_pyrightconfig(first_path: str) -> Path | None:
-    """Nearest pyrightconfig.json walking up from the first path (spec:
-    Python); None = none found, basedpyright defaults apply."""
+def _pyproject_has_pyright_table(pyproject: Path) -> bool:
+    """True iff pyproject.toml carries a [tool.basedpyright]/[tool.pyright]
+    table (only that counts as pyright config, spec: Python).  An
+    unparseable pyproject.toml does NOT count — keep walking."""
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return False
+    tool = data.get("tool")
+    return isinstance(tool, dict) and ("basedpyright" in tool or "pyright" in tool)
+
+
+def find_nearest_pyright_config(first_path: str) -> Path | None:
+    """Nearest pyright config walking up from the first path (spec: Python).
+
+    BOTH config kinds count: `pyrightconfig.json` and `pyproject.toml` whose
+    [tool.basedpyright]/[tool.pyright] section is present.  None = neither
+    kind found — the gate runs basedpyright from the first path's directory
+    and the tool's own upward discovery applies.
+    """
     start = Path(first_path).resolve()
     if start.is_file():
         start = start.parent
     for cand in (start, *start.parents):
-        cfg = cand / "pyrightconfig.json"
-        if cfg.is_file():
-            return cfg
+        if (cand / "pyrightconfig.json").is_file():
+            return cand / "pyrightconfig.json"
+        pyproject = cand / "pyproject.toml"
+        if pyproject.is_file() and _pyproject_has_pyright_table(pyproject):
+            return pyproject
     return None
 
 
@@ -235,9 +293,12 @@ def gate_pyright(paths: list[str] | None, pins: dict[str, object], timeout: int)
     """basedpyright on the given (changed) paths only.
 
     Exit discipline per spec; a wall timeout = exit 2 with a stderr line
-    (fail closed — a timed-out typecheck is never a pass).  When a
-    pyrightconfig.json is found walking up from the first path, we run from
-    its directory so basedpyright picks that exact config.
+    (fail closed — a timed-out typecheck is never a pass), and the timeout
+    kills the WHOLE process group (uvx -> python wrapper -> node).  When a
+    config of either kind is found walking up from the first path, we run
+    from its directory so basedpyright picks that exact config; when none is
+    found we run from the first path's directory — the tool's own upward
+    discovery applies (spec: "else the tool's own discovery").
     """
     if timeout <= 0:
         raise ConfigError(f"--timeout must be a positive number of seconds, got {timeout}")
@@ -245,17 +306,17 @@ def gate_pyright(paths: list[str] | None, pins: dict[str, object], timeout: int)
     for p in raw:
         if not Path(p).exists():
             raise ConfigError(f"path does not exist: {p}")
-    cfg = find_nearest_pyrightconfig(raw[0])
+    targets = [str(Path(p).resolve()) for p in raw]
+    cfg = find_nearest_pyright_config(raw[0])
     if cfg is not None:
         cwd = cfg.parent
-        targets = [str(Path(p).resolve()) for p in raw]
     else:
-        cwd = None
-        targets = raw
+        first = Path(raw[0]).resolve()
+        cwd = first.parent if first.is_file() else first
 
     argv = [*pinned_argv(pins, "basedpyright"), *targets]
     try:
-        proc = run_cmd(argv, cwd=cwd, timeout=timeout)
+        proc = run_cmd_new_session(argv, cwd=cwd, timeout=timeout)
     except ToolTimeout as exc:
         return die(f"pyright: {exc} (fail closed: a timed-out typecheck is never a pass)"), 0
     if proc is None:
@@ -284,44 +345,68 @@ LOCK_CANDIDATES = (
 )
 
 
+def _osv_list(obj: dict[str, object], key: str) -> list[object]:
+    """A collection key that must be a list when present; missing = []."""
+    value: object = obj.get(key, [])
+    if not isinstance(value, list):
+        raise ConfigError(f"fail-closed: osv JSON payload key {key!r} is not a list")
+    return cast("list[object]", value)  # isinstance-checked above
+
+
+def _osv_str(info: dict[str, object], key: str) -> str:
+    """A scalar key that must be a string when present; missing = '?'."""
+    value: object = info.get(key, "?")
+    if not isinstance(value, str):
+        raise ConfigError(f"fail-closed: osv JSON payload key {key!r} is not a string")
+    return value if value else "?"
+
+
+def _osv_dict(value: object, what: str) -> dict[str, object]:
+    """An object-valued payload slot: the isinstance check is the guard, the
+    cast only narrows the (already verified) type for the rest of the gate."""
+    if not isinstance(value, dict):
+        raise ConfigError(f"fail-closed: osv JSON {what} is not an object")
+    return cast("dict[str, object]", value)
+
+
 def parse_osv_json(payload: str) -> list[str]:
     """One advisory line per (package, vuln): `pkg ecosystem@version → osv-id`.
 
-    osv-scanner's own exit codes are NOT trusted (spec: Advisory — like
-    govulncheck, the scan results live in the JSON payload).
+    osv-scanner's own exit codes are NOT trusted for findings (spec: Advisory
+    — like govulncheck, the scan results live in the JSON payload), but the
+    payload itself is untrusted input: EVERY key the parser touches gets a
+    real isinstance check and an unexpected shape raises ConfigError ->
+    exit 2 (fail closed), never a traceback.  The returned lines are sorted
+    and deduplicated (spec: Advisory).
     """
-    data = cast("object", json.loads(payload))
-    if not isinstance(data, dict):
-        raise ValueError("osv JSON payload is not an object")
-    obj = cast(dict[str, object], data)
+    try:
+        data = cast("object", json.loads(payload))
+    except ValueError as exc:
+        raise ConfigError(f"fail-closed: osv JSON payload is not valid JSON: {exc}") from exc
+    obj = _osv_dict(data, "payload")
     out: list[str] = []
-    for result in cast(list[object], obj.get("results", [])):
-        if not isinstance(result, dict):
-            continue
-        r = cast(dict[str, object], result)
-        for pkg in cast(list[object], r.get("packages", [])):
-            if not isinstance(pkg, dict):
-                continue
-            p = cast(dict[str, object], pkg)
-            info = cast(dict[str, object], p.get("package", {}))
-            name = info.get("name", "?")
-            eco = info.get("ecosystem", "?")
-            ver = info.get("version", "?")
-            vulns = cast(list[object], p.get("vulnerabilities", []) or [])
-            for vuln in vulns:
-                if not isinstance(vuln, dict):
-                    continue
-                vid = cast(dict[str, object], vuln).get("id", "?")
+    for result in _osv_list(obj, "results"):
+        r = _osv_dict(result, "'results' entry")
+        for pkg in _osv_list(r, "packages"):
+            p = _osv_dict(pkg, "'packages' entry")
+            info = _osv_dict(p.get("package", {}), "'package'")
+            name = _osv_str(info, "name")
+            eco = _osv_str(info, "ecosystem")
+            ver = _osv_str(info, "version")
+            for vuln in _osv_list(p, "vulnerabilities"):
+                vid = _osv_str(_osv_dict(vuln, "'vulnerabilities' entry"), "id")
                 out.append(f"{name} {eco}@{ver} → {vid}")
-    return out
+    return sorted(set(out))
 
 
 def gate_osv(lock: str | None, lock_format: str | None, pins: dict[str, object]) -> tuple[int, int]:
     """Advisory vulnerability scan of one lockfile.
 
-    Clean payload = 0; new findings = 1 with one line per advisory; scanner
-    failure / empty lockfile = 2 (fail closed — an empty lockfile must not
-    look clean).
+    Clean payload = 0; new findings = 1 with one line per advisory (sorted,
+    deduplicated); scanner failure / empty lockfile / bad payload shape = 2
+    (fail closed — an empty lockfile or a failed scan must not look clean).
+    Scanner return codes (spec: Advisory): 0 and 1 are scan outcomes decided
+    from the JSON payload; ANY other rc = exit 2 regardless of the payload.
     """
     if lock is None:
         found = [c for c in LOCK_CANDIDATES if Path(c).is_file()]
@@ -352,15 +437,13 @@ def gate_osv(lock: str | None, lock_format: str | None, pins: dict[str, object])
     if proc is None:
         return die("osv-scanner invocation failed (go missing on PATH?)", EXIT_USAGE), 0
     forward_stderr(proc, "osv-scanner")
-    try:
-        findings = parse_osv_json(proc.stdout)
-    except ValueError:
-        return (
-            die(
-                f"fail-closed: osv-scanner produced no parseable JSON (exit {proc.returncode}); stderr above"
-            ),
-            0,
-        )
+    if proc.returncode not in (0, 1):
+        # rc 0/1 = scan outcomes (payload decides); ANY other rc = scanner
+        # failure -> exit 2 even when a valid-looking empty payload came back
+        # (spec: Advisory, fail closed).
+        return die(f"fail-closed: osv-scanner exited {proc.returncode}; stderr above"), 0
+    # parse_osv_json raises ConfigError on an unexpected payload shape -> exit 2
+    findings = parse_osv_json(proc.stdout)
     for ln in findings:
         print(ln)
     return (EXIT_FINDINGS if findings else EXIT_OK), len(findings)
@@ -989,9 +1072,10 @@ def gate_yaml(paths: list[str] | None) -> tuple[int, int]:
 
 def warn_shellcheck_version(binary: str, pins: dict[str, object]) -> None:
     """Warn (never fail) if the resolved shellcheck's version drifts from the pin."""
-    pin: object = pins_section(pins, "pins").get("shellcheck")
-    if not isinstance(pin, str) or not pin:
-        return
+    try:
+        pin = pin_version(pins, "shellcheck")
+    except ConfigError:
+        return  # no usable pin: nothing to compare against, never a gate failure
     proc = run_cmd([binary, "--version"])
     if proc is None or proc.returncode != 0:
         return
@@ -1184,7 +1268,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.required = False
 
     p = sub.add_parser("python", help="ruff format --check + ruff check (pinned)")
-    _: object = p.add_argument("--paths", nargs="*", default=None)
+    _ = p.add_argument("--paths", nargs="*", default=None)
 
     p = sub.add_parser(
         "pyright",
