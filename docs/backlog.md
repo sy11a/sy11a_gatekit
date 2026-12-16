@@ -2,22 +2,27 @@
 
 ## Open
 
-- [ ] **writer leg: bin/gatekit CLI v0** — implement docs/specs/gates.md
-      (python/go/seam/yaml/shell/dotnet/all), stdlib-only
-- [ ] **tests leg: tests/test_gatekit.py + synthetic fixtures** — good/bad per
-      stack, exit-code assertions; writer must not touch tests/
-- [ ] review leg over the writer run, then fix rounds
-- [ ] CI: .github/workflows/ci.yml green on this repo (dogfood)
-- [ ] consumer wiring: sy11a_targetScout profiles.json gate + .github/workflows
-      (checkout gatekit@pin), UPSTREAM_PIN file + ledger Budget column
-- [ ] verify staticcheck 2026.2.2 by running it once on desk (pins.json note)
+- [ ] post-v0 (from review r4/r5, spec §YAML out-of-scope list is the ruling):
+      multi-line plain scalars, multi-line flow lists, bare `-` bullets with keys
+      on following lines, quoted keys, `$(` spans across block-scalar line breaks
+- [ ] `tools/install-shellcheck.sh` (pinned release bootstrap for other machines)
 - [ ] verify osv_scanner pin empirically before any advisory gate wires it
       (marked unverified in pins.json)
-- [ ] tools/install-shellcheck.sh (pinned release bootstrap)
 - [ ] mutmut weekly boundary-module slot — belongs to the CONSUMER repo's test
-      cadence, not gatekit (document in gates.md §Consumer when first consumer lands)
+      cadence, not gatekit (document when the first consumer wires it)
 - [ ] upstream contribution: template-injection LinterRule PR to j3ssie/osmedeus
       (needs an upstream-facing fork flow; operator word before any public PR)
+- [ ] pyright gate (`gatekit pyright`) — scoped strict per ts-pair-001 verdict,
+      deferred from v0 (fast-gate-only scope)
+- [ ] osv-scanner advisory gate (nightly, exit 128 must fail) — consumer-side
+      wiring once the pin is verified
+
+## Done
+
+- [x] 2026-12-16: v0 merged (ad0ec58) after 5 review rounds (APPROVE); dogfood CI
+      green; first consumer wired (sy11a/target-scout: gates workflow @pin +
+      writer profile gate chain)
+
 
 ## Decisions
 
