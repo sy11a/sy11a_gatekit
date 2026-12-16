@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "23 4 * * *"   # nightly: advisory job only
 
 jobs:
   gates:
@@ -19,8 +21,30 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "stable"
-      - name: dogfood gates (compile + gatekit self-check + suite)
+      - name: dogfood gates (compile + gatekit self-check + typecheck + suite)
         run: |
           python3 -m py_compile bin/gatekit
           bin/gatekit python --paths bin/gatekit
+          bin/gatekit pyright --paths bin/gatekit
           uvx --from pytest pytest tests/ -q
+
+  advisory:
+    # nightly dependency-vulnerability scan — advisory class, NOT a push gate
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+      - name: osv scan of the lockfile (if present)
+        run: |
+          test -f uv.lock || { echo "no lockfile — nothing to scan"; exit 0; }
+          bin/gatekit osv --lock uv.lock --lock-file-format uv.lock
