@@ -26,7 +26,10 @@ error), one finding per line on stdout.
   codes per discipline; a wall timeout (default
   300s, `--timeout`) = exit 2 with a stderr line (fail closed — a timed-out
   typecheck is never a pass; the timeout kills the WHOLE process group — uvx
-  spawns a Python wrapper and then node, all must die). Consumers wire it as
+  spawns a Python wrapper and then node, all must die). When the walk-up finds a
+  config, the gate passes it EXPLICITLY (`-p <cfg>`) — tool's own discovery may
+  otherwise load a different (outer) config than the one the gate found.
+  Consumers wire it as
   their own CI step with a warm
   uv cache.
 
@@ -38,7 +41,9 @@ JSON output (exit codes NOT trusted — like govulncheck, scan results are in th
 payload). New findings = exit 1 with one line per advisory (`pkg ecosystem@version
 → osv-id`); clean = exit 0; scanner failure/empty lockfile = exit 2 (fail closed;
 empty lockfile must not look clean). Scanner return codes: 0 and 1 are scan
-outcomes decided from the JSON payload; ANY other rc = exit 2. Advisory lines are
+outcomes decided from the JSON payload; ANY other rc = exit 2. Schema drift is
+never clean: a payload without the `results` key = exit 2, and scanner rc 1 with
+zero parsed advisories = exit 2. Advisory lines are
 sorted and deduplicated. Runs nightly/on image build in consumer CI.
 
 ## Go (`gatekit go [--paths ...]`)
